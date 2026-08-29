@@ -37,20 +37,23 @@ Build a safety construction app that detects people without safety equipment, ca
 - Added descriptive `data-testid` hooks across interactive and critical user-facing elements.
 - Added image error fallback for worker and alert evidence images.
 - Verified frontend production build, backend compilation, and browser flow across desktop/mobile coverage.
+- Added email/password JWT sessions with Operator and Supervisor role permissions.
+- Added worksite fields to worker and alert records, continuous three-second camera sampling, YOLO checkpoint readiness and frame inference endpoints, supervisor analytics, and CSV/PDF incident report downloads.
+- Real PPE inference is gated on the user-provided trained PPE `.pt` checkpoint; no checkpoint was attached to this run.
 
 ## Prioritized backlog
 
 ### P0 — next tasks
-- Replace deterministic demo detection with a real PPE computer-vision service.
-- Add authenticated supervisor/operator roles and protected portals.
-- Add camera frame capture and actual captured-frame upload/storage.
+- Attach the trained PPE `.pt` checkpoint at `/app/backend/models/ppe.pt` and validate class labels against the sector equipment list.
+- Tune continuous detection thresholds and temporal smoothing using real site footage.
+- Add camera frame capture and durable object storage for evidence images.
 
 ### P1
 - Add email/SMS escalation preferences for supervisors.
 - Add worker search and filtering in the directory.
-- Add alert filters, station identifiers, and exportable incident reports.
+- Add alert filters and station identifiers.
 
 ### P2
-- Add trend analytics by site, sector, equipment type, and shift.
+- Add trend analytics by shift and time range.
 - Add configurable equipment requirements per site.
 - Add offline capture queue for low-connectivity worksites.

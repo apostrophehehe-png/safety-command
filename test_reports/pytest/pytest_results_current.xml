@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="2" time="0.584" timestamp="2026-08-29T17:10:25.912453+00:00" hostname="agent-env-0b6e5fbf-6f53-4651-9a05-89daa0f54c0b"><testcase classname="tests.backend_test" name="test_workers_and_alerts_crud_flow" time="0.000"><failure message="AssertionError: assert ''">backend/tests/backend_test.py:10: in test_workers_and_alerts_crud_flow
+    assert BASE_URL
+E   AssertionError: assert ''</failure></testcase><testcase classname="tests.backend_test" name="test_invalid_sector_rejected" time="0.001"><failure message="requests.exceptions.MissingSchema: Invalid URL '/api/workers': No scheme supplied. Perhaps you meant https:///api/workers?">backend/tests/backend_test.py:51: in test_invalid_sector_rejected
+    response = requests.post(
+/root/.venv/lib/python3.11/site-packages/requests/api.py:134: in post
+    return request("post", url, data=data, json=json, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/root/.venv/lib/python3.11/site-packages/requests/api.py:71: in request
+    return session.request(method=method, url=url, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/root/.venv/lib/python3.11/site-packages/requests/sessions.py:635: in request
+    prep = self.prepare_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+/root/.venv/lib/python3.11/site-packages/requests/sessions.py:541: in prepare_request
+    p.prepare(
+/root/.venv/lib/python3.11/site-packages/requests/models.py:439: in prepare
+    self.prepare_url(url, params)
+/root/.venv/lib/python3.11/site-packages/requests/models.py:514: in prepare_url
+    raise MissingSchema(
+E   requests.exceptions.MissingSchema: Invalid URL '/api/workers': No scheme supplied. Perhaps you meant https:///api/workers?</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="2" time="1.074" timestamp="2026-08-29T17:10:30.914886+00:00" hostname="agent-env-0b6e5fbf-6f53-4651-9a05-89daa0f54c0b"><testcase classname="tests.backend_test" name="test_workers_and_alerts_crud_flow" time="0.369"><failure message="AssertionError: {&quot;detail&quot;:&quot;Sign in required&quot;}&#10;assert 401 == 200&#10; +  where 401 = &lt;Response [401]&gt;.status_code">backend/tests/backend_test.py:20: in test_workers_and_alerts_crud_flow
+    assert worker.status_code == 200, worker.text
+E   AssertionError: {"detail":"Sign in required"}
+E   assert 401 == 200
+E    +  where 401 = &lt;Response [401]&gt;.status_code</failure></testcase><testcase classname="tests.backend_test" name="test_invalid_sector_rejected" time="0.152"><failure message="assert 401 == 400&#10; +  where 401 = &lt;Response [401]&gt;.status_code">backend/tests/backend_test.py:56: in test_invalid_sector_rejected
+    assert response.status_code == 400
+E   assert 401 == 400
+E    +  where 401 = &lt;Response [401]&gt;.status_code</failure></testcase></testsuite></testsuites>

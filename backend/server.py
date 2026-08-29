@@ -1,174 +1,150 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import Response, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
-from pathlib import Path
+from pymongo import ReturnDocument
 from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional
-import uuid
-from datetime import datetime, timezone
-
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+import bcrypt, csv, io, jwt, logging, os, uuid
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
-
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+load_dotenv(ROOT_DIR / ".env")
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
-
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
+db = client[os.environ["DB_NAME"]]
+JWT_SECRET = os.environ["JWT_SECRET"]
+MODEL_PATH = os.environ["MODEL_PATH"]
+security = HTTPBearer(auto_error=False)
 api_router = APIRouter(prefix="/api")
 
-
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-class StatusCheckCreate(BaseModel):
-    client_name: str
-
-SECTORS = {
-    "Construction": ["Helmet", "Vest", "Gloves", "Boots"],
-    "Mining": ["Helmet", "Reflective Vest", "Respirator", "Goggles", "Boots"],
-    "Oil & Gas": ["Helmet", "FR Clothing", "Gloves", "Goggles", "Face Shield", "Harness", "Gas Protection"],
-    "Power/Electrical": ["Helmet", "Insulated PPE/Gloves", "Arc-Rated Clothing", "Safety Shoes"],
-    "Welding/Metalwork": ["Welding Helmet", "Gloves", "Goggles", "Protective Clothing"],
-    "Chemical Industry": ["Chemical Suit", "Gloves", "Goggles", "Respirator", "Face Shield", "Spill Protection"],
-    "Pharmaceutical": ["Mask", "Hairnet", "Shoe Covers", "Hygiene Gear"],
-    "Food Processing": ["Hairnet", "Gloves", "Mask/Apron", "Safety Shoes"],
-    "Aviation/Ground Operations": ["High-Visibility Vest", "Hearing Protection", "Safety Shoes"],
-    "Steel/Cement": ["Helmet", "Goggles", "Gloves", "Respirator", "Hearing & Heat Protection"],
-}
+SECTORS = {"Construction": ["Helmet", "Vest", "Gloves", "Boots"], "Mining": ["Helmet", "Reflective Vest", "Respirator", "Goggles", "Boots"], "Oil & Gas": ["Helmet", "FR Clothing", "Gloves", "Goggles", "Face Shield", "Harness", "Gas Protection"], "Power/Electrical": ["Helmet", "Insulated PPE/Gloves", "Arc-Rated Clothing", "Safety Shoes"], "Welding/Metalwork": ["Welding Helmet", "Gloves", "Goggles", "Protective Clothing"], "Chemical Industry": ["Chemical Suit", "Gloves", "Goggles", "Respirator", "Face Shield", "Spill Protection"], "Pharmaceutical": ["Mask", "Hairnet", "Shoe Covers", "Hygiene Gear"], "Food Processing": ["Hairnet", "Gloves", "Mask/Apron", "Safety Shoes"], "Aviation/Ground Operations": ["High-Visibility Vest", "Hearing Protection", "Safety Shoes"], "Steel/Cement": ["Helmet", "Goggles", "Gloves", "Respirator", "Hearing & Heat Protection"]}
 
 class WorkerCreate(BaseModel):
-    name: str
-    employee_number: str
-    phone: str
-    sector: str
-    photo_url: Optional[str] = None
-
+    name: str; employee_number: str; phone: str; sector: str; worksite: str = "Main Site"; photo_url: Optional[str] = None
 class Worker(WorkerCreate):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    registered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
+    id: str = Field(default_factory=lambda: str(uuid.uuid4())); registered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 class AlertCreate(BaseModel):
-    worker_name: str
-    employee_number: str
-    sector: str
-    missing_equipment: List[str]
-    captured_image: Optional[str] = None
-
+    worker_name: str; employee_number: str; sector: str; worksite: str = "Main Site"; missing_equipment: List[str]; captured_image: Optional[str] = None
 class Alert(AlertCreate):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    status: str = "Open"
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    id: str = Field(default_factory=lambda: str(uuid.uuid4())); status: str = "Open"; timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+class RegisterInput(BaseModel):
+    email: str; password: str; role: str = "Operator"
+class FrameResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str; sector: str; worksite: str; detections: list; missing_equipment: List[str]; model_ready: bool
 
-# Add your routes to the router instead of directly to app
+def now_iso(): return datetime.now(timezone.utc).isoformat()
+def clean_datetime(doc, key):
+    if isinstance(doc.get(key), str): doc[key] = datetime.fromisoformat(doc[key])
+    return doc
+def token_for(user):
+    return jwt.encode({"sub": user["id"], "email": user["email"], "role": user["role"], "exp": datetime.now(timezone.utc) + timedelta(hours=8)}, JWT_SECRET, algorithm="HS256")
+async def current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    if not credentials: raise HTTPException(401, "Sign in required")
+    try: payload = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError: raise HTTPException(401, "Invalid or expired session")
+    user = await db.users.find_one({"id": payload.get("sub"), "disabled": {"$ne": True}}, {"_id": 0})
+    if not user: raise HTTPException(401, "User not found")
+    return user
+def require_role(*roles):
+    async def check(user=Depends(current_user)):
+        if user["role"] not in roles: raise HTTPException(403, "This workspace is restricted")
+        return user
+    return check
+
 @api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
-
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
-
+async def root(): return {"message": "SafeGuard API online"}
 @api_router.get("/sectors")
-async def get_sectors():
-    return SECTORS
+async def get_sectors(): return SECTORS
+@api_router.post("/auth/register")
+async def register(input: RegisterInput):
+    if input.role not in {"Operator", "Supervisor"} or len(input.password) < 8: raise HTTPException(400, "Choose a valid role and password of at least 8 characters")
+    doc = {"id": str(uuid.uuid4()), "email": input.email.lower().strip(), "password_hash": bcrypt.hashpw(input.password.encode(), bcrypt.gensalt()).decode(), "role": input.role, "disabled": False, "created_at": now_iso()}
+    try: await db.users.insert_one(doc)
+    except Exception: raise HTTPException(409, "Email already registered")
+    return {"access_token": token_for(doc), "role": doc["role"], "email": doc["email"]}
+@api_router.post("/auth/login")
+async def login(input: RegisterInput):
+    user = await db.users.find_one({"email": input.email.lower().strip()}, {"_id": 0})
+    if not user or not bcrypt.checkpw(input.password.encode(), user["password_hash"].encode()): raise HTTPException(401, "Incorrect email or password")
+    return {"access_token": token_for(user), "role": user["role"], "email": user["email"]}
+@api_router.get("/auth/me")
+async def me(user=Depends(current_user)): return {"email": user["email"], "role": user["role"]}
 
 @api_router.post("/workers", response_model=Worker)
-async def create_worker(input: WorkerCreate):
-    if input.sector not in SECTORS:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=400, detail="Unknown sector")
-    worker = Worker(**input.model_dump())
-    doc = worker.model_dump()
-    doc["registered_at"] = doc["registered_at"].isoformat()
-    await db.workers.insert_one(doc)
-    return worker
-
+async def create_worker(input: WorkerCreate, _user=Depends(require_role("Operator", "Supervisor"))):
+    if input.sector not in SECTORS: raise HTTPException(400, "Unknown sector")
+    worker = Worker(**input.model_dump()); doc = worker.model_dump(); doc["registered_at"] = doc["registered_at"].isoformat(); await db.workers.insert_one(doc); return worker
 @api_router.get("/workers", response_model=List[Worker])
-async def get_workers():
+async def get_workers(_user=Depends(require_role("Operator", "Supervisor"))):
     docs = await db.workers.find({}, {"_id": 0}).sort("registered_at", -1).to_list(1000)
-    for doc in docs:
-        if isinstance(doc.get("registered_at"), str):
-            doc["registered_at"] = datetime.fromisoformat(doc["registered_at"])
-    return docs
-
+    return [clean_datetime(d, "registered_at") for d in docs]
 @api_router.post("/alerts", response_model=Alert)
-async def create_alert(input: AlertCreate):
-    alert = Alert(**input.model_dump())
-    doc = alert.model_dump()
-    doc["timestamp"] = doc["timestamp"].isoformat()
-    await db.alerts.insert_one(doc)
-    return alert
-
+async def create_alert(input: AlertCreate, _user=Depends(require_role("Operator", "Supervisor"))):
+    alert = Alert(**input.model_dump()); doc = alert.model_dump(); doc["timestamp"] = doc["timestamp"].isoformat(); await db.alerts.insert_one(doc); return alert
 @api_router.get("/alerts", response_model=List[Alert])
-async def get_alerts():
-    docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000)
-    for doc in docs:
-        if isinstance(doc.get("timestamp"), str):
-            doc["timestamp"] = datetime.fromisoformat(doc["timestamp"])
-    return docs
-
+async def get_alerts(_user=Depends(require_role("Operator", "Supervisor"))):
+    docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000); return [clean_datetime(d, "timestamp") for d in docs]
 @api_router.patch("/alerts/{alert_id}", response_model=Alert)
-async def update_alert(alert_id: str, status: str):
-    doc = await db.alerts.find_one_and_update({"id": alert_id}, {"$set": {"status": status}}, return_document=True, projection={"_id": 0})
-    if not doc:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=404, detail="Alert not found")
-    if isinstance(doc.get("timestamp"), str):
-        doc["timestamp"] = datetime.fromisoformat(doc["timestamp"])
-    return doc
+async def update_alert(alert_id: str, status: str, _user=Depends(require_role("Supervisor"))):
+    doc = await db.alerts.find_one_and_update({"id": alert_id}, {"$set": {"status": status}}, return_document=ReturnDocument.AFTER, projection={"_id": 0})
+    if not doc: raise HTTPException(404, "Alert not found")
+    return clean_datetime(doc, "timestamp")
 
-# Include the router in the main app
-app.include_router(api_router)
+def run_yolo(frame):
+    if not Path(MODEL_PATH).exists(): return [], False
+    try:
+        from ultralytics import YOLO
+        model = YOLO(MODEL_PATH); result = model.predict(frame, conf=0.4, imgsz=640, verbose=False)[0]; items = []
+        for box in result.boxes:
+            items.append({"label": result.names[int(box.cls[0])], "confidence": round(float(box.conf[0]), 3), "box": [round(float(v), 1) for v in box.xyxy[0].tolist()]})
+        return items, True
+    except Exception as exc:
+        logging.getLogger(__name__).warning("YOLO inference unavailable: %s", exc); return [], False
+@api_router.get("/model/status")
+async def model_status(_user=Depends(require_role("Operator", "Supervisor"))): return {"ready": Path(MODEL_PATH).exists(), "model_path": MODEL_PATH, "message": "Upload a trained PPE .pt checkpoint to enable real PPE inference" if not Path(MODEL_PATH).exists() else "PPE model ready"}
+@api_router.post("/detections/frame", response_model=FrameResult)
+async def detect_frame(sector: str, worksite: str = "Main Site", file: UploadFile = File(...), user=Depends(require_role("Operator", "Supervisor"))):
+    if sector not in SECTORS: raise HTTPException(400, "Unknown sector")
+    raw = await file.read()
+    if len(raw) > 8_000_000: raise HTTPException(413, "Frame too large")
+    detections, ready = [], False
+    if Path(MODEL_PATH).exists():
+        import cv2, numpy as np
+        frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR); detections, ready = run_yolo(frame) if frame is not None else ([], False)
+    labels = {str(x["label"]).lower() for x in detections}; missing = [item for item in SECTORS[sector] if item.lower() not in labels]
+    record = {"id": str(uuid.uuid4()), "sector": sector, "worksite": worksite, "detections": detections, "missing_equipment": missing, "model_ready": ready, "created_at": now_iso(), "operator": user["email"]}
+    await db.detections.insert_one(record)
+    return FrameResult(id=record["id"], sector=sector, worksite=worksite, detections=detections, missing_equipment=missing, model_ready=ready)
+@api_router.get("/analytics")
+async def analytics(_user=Depends(require_role("Supervisor"))):
+    docs = await db.alerts.find({}, {"_id": 0, "sector": 1, "worksite": 1, "missing_equipment": 1, "status": 1}).to_list(10000); sectors = {}; sites = {}; equipment = {}
+    for doc in docs:
+        sectors[doc.get("sector", "Unknown")] = sectors.get(doc.get("sector", "Unknown"), 0) + 1; sites[doc.get("worksite", "Main Site")] = sites.get(doc.get("worksite", "Main Site"), 0) + 1
+        for item in doc.get("missing_equipment", []): equipment[item] = equipment.get(item, 0) + 1
+    return {"total_alerts": len(docs), "open_alerts": sum(1 for d in docs if d.get("status") == "Open"), "by_sector": sectors, "by_site": sites, "missing_equipment": equipment}
+def report_rows(docs):
+    rows = []
+    for d in docs: rows.append([d.get("timestamp", ""), d.get("worker_name", ""), d.get("employee_number", ""), d.get("sector", ""), d.get("worksite", "Main Site"), ", ".join(d.get("missing_equipment", [])), d.get("status", "")])
+    return rows
+@api_router.get("/reports/alerts.csv")
+async def csv_report(_user=Depends(require_role("Supervisor"))):
+    docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(10000); out = io.StringIO(); writer = csv.writer(out); writer.writerow(["Timestamp", "Worker", "Employee Number", "Sector", "Worksite", "Missing Equipment", "Status"]); writer.writerows(report_rows(docs)); return StreamingResponse(iter([out.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=safeguard-alerts.csv"})
+@api_router.get("/reports/alerts.pdf")
+async def pdf_report(_user=Depends(require_role("Supervisor"))):
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+    docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000); stream = io.BytesIO(); pdf = canvas.Canvas(stream, pagesize=letter); y = 760; pdf.setFont("Helvetica-Bold", 16); pdf.drawString(42, y, "SafeGuard PPE Incident Report"); y -= 28; pdf.setFont("Helvetica", 8)
+    for row in report_rows(docs):
+        pdf.drawString(42, y, " | ".join(str(v) for v in row)[:125]); y -= 14
+        if y < 45: pdf.showPage(); y = 760; pdf.setFont("Helvetica", 8)
+    pdf.save(); stream.seek(0); return Response(stream.read(), media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=safeguard-alerts.pdf"})
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
+app = FastAPI(title="SafeGuard PPE API"); app.include_router(api_router); app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","), allow_methods=["*"], allow_headers=["*"])
+logging.basicConfig(level=logging.INFO)
 @app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+async def shutdown_db_client(): client.close()
