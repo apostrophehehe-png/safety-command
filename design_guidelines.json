@@ -1,0 +1,65 @@
+{
+  "app_name": "SafeGuard AI - PPE & Safety Compliance Monitoring System",
+  "archetype": "The Performance Pro & Tactical Industrial",
+  "colors": {
+    "primary": "#FF3B30",
+    "primary_dark": "#D70015",
+    "accent": "#007AFF",
+    "obsidian": "#0A0A0A",
+    "slate_dark": "#161618",
+    "slate_card": "#1E1E22",
+    "success": "#34C759",
+    "warning": "#FF9500",
+    "text_main": "#F5F5F7",
+    "text_muted": "#8E8E93",
+    "border_color": "#2C2C30"
+  },
+  "typography": {
+    "heading_font": "Barlow Condensed, sans-serif",
+    "body_font": "Inter, sans-serif",
+    "h1": "text-4xl sm:text-5xl lg:text-6xl tracking-tight font-black",
+    "h2": "text-2xl sm:text-3xl lg:text-4xl tracking-tight font-bold",
+    "h3": "text-xl sm:text-2xl font-bold",
+    "h4": "text-lg sm:text-xl font-semibold",
+    "body": "text-base font-normal",
+    "small": "text-sm text-gray-400"
+  },
+  "visual_enhancers": {
+    "border_radius": "rounded-xl",
+    "card_style": "bg-[#1E1E22] border border-[#2C2C30] shadow-xl p-6",
+    "glassmorphism": "backdrop-blur-xl bg-[#0A0A0A]/80 border border-white/10",
+    "tactical_glow": "shadow-[0_0_20px_rgba(255,59,48,0.15)]"
+  },
+  "sectors_and_equipment": {
+    "Construction": ["Helmet", "Vest", "Gloves", "Boots"],
+    "Mining": ["Helmet", "Reflective Vest", "Respirator", "Goggles", "Boots"],
+    "Oil & Gas": ["Helmet", "FR Clothing", "Gloves", "Goggles", "Face Shield", "Harness", "Gas Protection"],
+    "Power/Electrical": ["Helmet", "Insulated PPE/Gloves", "Arc-Rated Clothing", "Safety Shoes"],
+    "Welding/Metalwork": ["Welding Helmet", "Gloves", "Goggles", "Protective Clothing"],
+    "Chemical Industry": ["Chemical Suit", "Gloves", "Goggles", "Respirator", "Face Shield", "Spill Protection"],
+    "Pharmaceutical": ["Mask", "Hairnet", "Shoe Covers", "Hygiene Gear"],
+    "Food Processing": ["Hairnet", "Gloves", "Mask/Apron", "Safety Shoes"],
+    "Aviation/Ground Operations": ["High-Visibility Vest", "Hearing Protection", "Safety Shoes"],
+    "Steel/Cement": ["Helmet", "Goggles", "Gloves", "Respirator", "Hearing & Heat Protection"]
+  },
+  "image_urls": [
+    {
+      "category": "construction_safety",
+      "image_url": "https://images.unsplash.com/photo-1622612063021-116cc3407145?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjV8MHwxfHNlYXJjaHwzfHxjb25zdHJ1Y3Rpb24lMjB3b3JrZXIlMjBzYWZldHklMjBoZWxtZXQlMjB2ZXN0fGVufDB8fHx8MTc4ODAyMjMyNnww&ixlib=rb-4.1.0&q=85",
+      "description": "Construction worker with helmet and vest"
+    },
+    {
+      "category": "industrial_worker",
+      "image_url": "https://images.unsplash.com/photo-1528953030358-b0c7de371f1f?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjV8MHwxfHNlYXJjaHwxfHxpbmR1c3RyaWFsJTIwd29ya2VyJTIwZmFjdG9yeSUyMHNhZmV0eSUyMGdlYXJ8ZW58MHx8fHwxNzg4MDIyMzI3fDA&ixlib=rb-4.1.0&q=85",
+      "description": "Industrial worker in safety gear"
+    }
+  ],
+  "instructions_to_main_agent": "Build a robust hybrid fullstack safety construction app with PPE monitoring dashboard, sector selection, photo upload DEMO detection, live camera DEMO detection, worker registration portal, supervisor alerts portal with browser beep, captured images, worker details, and status management.",
+  "UNIVERSAL GUIDELINES FOR MAIN AGENT": [
+    "Ensure all interactive elements have data-testid attributes",
+    "Never use full transparent backgrounds in headers or overlays",
+    "Follow Performance Pro color scheme and typography",
+    "Include sound synthesizer for browser beep alerts on missing safety equipment",
+    "Implement both worker registration and supervisor alert management"
+  ]
+}

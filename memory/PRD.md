@@ -1,0 +1,56 @@
+# SafeGuard AI — Product Handoff
+
+## Original problem statement
+Build a safety construction app that detects people without safety equipment, captures pictures, identifies registered name and number, alerts supervisors with a beep, and provides separate registration and supervisor portals. Support selectable industry categories and equipment checklists across Construction, Mining, Oil & Gas, Power/Electrical, Welding/Metalwork, Chemical Industry, Pharmaceutical, Food Processing, Aviation/Ground Operations, and Steel/Cement.
+
+## Architecture decisions
+- React frontend with three in-app workspaces: Monitor, Worker register, and Supervisor alerts.
+- FastAPI backend with MongoDB persistence for workers and alerts.
+- Frontend uses only `REACT_APP_BACKEND_URL`; backend uses existing `MONGO_URL` and `DB_NAME`.
+- PPE detection is intentionally DEMO logic for this MVP; the integration point is the run-detection action.
+- Browser Web Audio API provides the local beep; supervisor delivery is intentionally in-app for this MVP.
+- Images use a supplied industrial safety image as the demo preview and a safe fallback for unavailable URLs.
+
+## User personas
+- Site operator: selects a sector, uploads a worker image or starts a camera, and runs a compliance scan.
+- Safety administrator: registers workers with identity, contact, sector, and photo details.
+- Supervisor: reviews captured PPE exceptions and acknowledges or closes alerts.
+
+## Core requirements (static)
+- Choose one sector per monitoring session.
+- Show that sector’s required PPE checklist.
+- Upload photo and live camera demo controls.
+- Generate a detected worker, missing equipment, captured image, and timestamp.
+- Beep on non-compliance and save an in-app supervisor alert.
+- Register worker name, employee number, phone, sector, and photo.
+- Display supervisor alert status and allow acknowledge/close actions.
+
+## What's been implemented
+
+### 2026-05-04
+- Replaced starter placeholder with SafeGuard tactical industrial UI.
+- Added all ten sector checklists and responsive monitoring workspace.
+- Added photo upload preview, live camera permission flow, deterministic DEMO detection, browser beep, and scan result state.
+- Added worker registration form and MongoDB-backed worker directory.
+- Added MongoDB-backed supervisor alerts with image, worker details, missing equipment, timestamp, and status actions.
+- Added API endpoints for sectors, workers, alerts, and alert status updates.
+- Added descriptive `data-testid` hooks across interactive and critical user-facing elements.
+- Added image error fallback for worker and alert evidence images.
+- Verified frontend production build, backend compilation, and browser flow across desktop/mobile coverage.
+
+## Prioritized backlog
+
+### P0 — next tasks
+- Replace deterministic demo detection with a real PPE computer-vision service.
+- Add authenticated supervisor/operator roles and protected portals.
+- Add camera frame capture and actual captured-frame upload/storage.
+
+### P1
+- Add email/SMS escalation preferences for supervisors.
+- Add worker search and filtering in the directory.
+- Add alert filters, station identifiers, and exportable incident reports.
+
+### P2
+- Add trend analytics by site, sector, equipment type, and shift.
+- Add configurable equipment requirements per site.
+- Add offline capture queue for low-connectivity worksites.
