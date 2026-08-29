@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from dotenv import load_dotenv
@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-import bcrypt, csv, io, jwt, logging, os, uuid
+import bcrypt, csv, io, jwt, logging, os, requests, uuid
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -18,8 +18,47 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 JWT_SECRET = os.environ["JWT_SECRET"]
 MODEL_PATH = os.environ["MODEL_PATH"]
+APP_NAME = os.environ.get("APP_NAME", "safeguard")
+STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
+STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+storage_key = None
 security = HTTPBearer(auto_error=False)
 api_router = APIRouter(prefix="/api")
+
+def init_storage(force: bool = False):
+    global storage_key
+    if storage_key and not force: return storage_key
+    if not EMERGENT_KEY: return None
+    try:
+        resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+        resp.raise_for_status(); storage_key = resp.json()["storage_key"]; return storage_key
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Storage init failed: %s", exc); return None
+def put_object(path: str, data: bytes, content_type: str) -> Optional[dict]:
+    key = init_storage()
+    if not key: return None
+    try:
+        resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=60)
+        if resp.status_code == 404:
+            key = init_storage(force=True)
+            if not key: return None
+            resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=60)
+        resp.raise_for_status(); return resp.json()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Storage upload failed: %s", exc); return None
+def get_object(path: str):
+    key = init_storage()
+    if not key: return None, None
+    try:
+        resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+        if resp.status_code == 404:
+            key = init_storage(force=True)
+            if not key: return None, None
+            resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+        resp.raise_for_status(); return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Storage download failed: %s", exc); return None, None
 
 SECTORS = {"Construction": ["Helmet", "Vest", "Gloves", "Boots"], "Mining": ["Helmet", "Reflective Vest", "Respirator", "Goggles", "Boots"], "Oil & Gas": ["Helmet", "FR Clothing", "Gloves", "Goggles", "Face Shield", "Harness", "Gas Protection"], "Power/Electrical": ["Helmet", "Insulated PPE/Gloves", "Arc-Rated Clothing", "Safety Shoes"], "Welding/Metalwork": ["Welding Helmet", "Gloves", "Goggles", "Protective Clothing"], "Chemical Industry": ["Chemical Suit", "Gloves", "Goggles", "Respirator", "Face Shield", "Spill Protection"], "Pharmaceutical": ["Mask", "Hairnet", "Shoe Covers", "Hygiene Gear"], "Food Processing": ["Hairnet", "Gloves", "Mask/Apron", "Safety Shoes"], "Aviation/Ground Operations": ["High-Visibility Vest", "Hearing Protection", "Safety Shoes"], "Steel/Cement": ["Helmet", "Goggles", "Gloves", "Respirator", "Hearing & Heat Protection"]}
 
@@ -35,7 +74,7 @@ class RegisterInput(BaseModel):
     email: str; password: str; role: str = "Operator"
 class FrameResult(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    id: str; sector: str; worksite: str; detections: list; missing_equipment: List[str]; model_ready: bool
+    id: str; sector: str; worksite: str; detections: list; missing_equipment: List[str]; model_ready: bool; evidence_path: Optional[str] = None
 
 def now_iso(): return datetime.now(timezone.utc).isoformat()
 def clean_datetime(doc, key):
@@ -117,16 +156,61 @@ async def detect_frame(sector: str, worksite: str = "Main Site", file: UploadFil
         import cv2, numpy as np
         frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR); detections, ready = run_yolo(frame) if frame is not None else ([], False)
     labels = {str(x["label"]).lower() for x in detections}; missing = [item for item in SECTORS[sector] if item.lower() not in labels]
-    record = {"id": str(uuid.uuid4()), "sector": sector, "worksite": worksite, "detections": detections, "missing_equipment": missing, "model_ready": ready, "created_at": now_iso(), "operator": user["email"]}
+    evidence_path = None
+    if missing or ready:
+        obj_path = f"{APP_NAME}/evidence/{user['id']}/{uuid.uuid4()}.jpg"
+        result = put_object(obj_path, raw, file.content_type or "image/jpeg")
+        if result: evidence_path = result["path"]
+    record = {"id": str(uuid.uuid4()), "sector": sector, "worksite": worksite, "detections": detections, "missing_equipment": missing, "model_ready": ready, "created_at": now_iso(), "operator": user["email"], "evidence_path": evidence_path}
     await db.detections.insert_one(record)
-    return FrameResult(id=record["id"], sector=sector, worksite=worksite, detections=detections, missing_equipment=missing, model_ready=ready)
+    return FrameResult(id=record["id"], sector=sector, worksite=worksite, detections=detections, missing_equipment=missing, model_ready=ready, evidence_path=evidence_path)
+
+@api_router.get("/files/{path:path}")
+async def download_file(path: str, auth: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
+    token = None
+    if authorization and authorization.startswith("Bearer "): token = authorization.split(" ", 1)[1]
+    elif auth: token = auth
+    if not token: raise HTTPException(401, "Sign in required")
+    try: jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError: raise HTTPException(401, "Invalid or expired session")
+    data, content_type = get_object(path)
+    if not data: raise HTTPException(404, "Evidence not found")
+    return Response(content=data, media_type=content_type or "image/jpeg")
+SHIFT_HOURS = {"Morning": (6, 14), "Afternoon": (14, 22), "Night": (22, 6)}
+def shift_of(dt: datetime) -> str:
+    h = dt.hour
+    if 6 <= h < 14: return "Morning"
+    if 14 <= h < 22: return "Afternoon"
+    return "Night"
+def parse_dt(value: Optional[str]) -> Optional[datetime]:
+    if not value: return None
+    try: return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError: return None
+
 @api_router.get("/analytics")
-async def analytics(_user=Depends(require_role("Supervisor"))):
-    docs = await db.alerts.find({}, {"_id": 0, "sector": 1, "worksite": 1, "missing_equipment": 1, "status": 1}).to_list(10000); sectors = {}; sites = {}; equipment = {}
+async def analytics(start_date: Optional[str] = None, end_date: Optional[str] = None, shift: Optional[str] = None, _user=Depends(require_role("Supervisor"))):
+    query = {}
+    start_dt = parse_dt(start_date); end_dt = parse_dt(end_date)
+    if start_dt or end_dt:
+        query["timestamp"] = {}
+        if start_dt: query["timestamp"]["$gte"] = start_dt.isoformat()
+        if end_dt: query["timestamp"]["$lte"] = end_dt.isoformat()
+    docs = await db.alerts.find(query, {"_id": 0}).to_list(20000)
+    sectors, sites, equipment, shifts, daily = {}, {}, {}, {"Morning": 0, "Afternoon": 0, "Night": 0}, {}
+    filtered = []
     for doc in docs:
-        sectors[doc.get("sector", "Unknown")] = sectors.get(doc.get("sector", "Unknown"), 0) + 1; sites[doc.get("worksite", "Main Site")] = sites.get(doc.get("worksite", "Main Site"), 0) + 1
+        ts = doc.get("timestamp"); dt = parse_dt(ts) if isinstance(ts, str) else ts
+        if not isinstance(dt, datetime): continue
+        s = shift_of(dt)
+        if shift and shift != s: continue
+        filtered.append(doc)
+        sectors[doc.get("sector", "Unknown")] = sectors.get(doc.get("sector", "Unknown"), 0) + 1
+        sites[doc.get("worksite", "Main Site")] = sites.get(doc.get("worksite", "Main Site"), 0) + 1
+        shifts[s] = shifts.get(s, 0) + 1
+        day = dt.date().isoformat(); daily[day] = daily.get(day, 0) + 1
         for item in doc.get("missing_equipment", []): equipment[item] = equipment.get(item, 0) + 1
-    return {"total_alerts": len(docs), "open_alerts": sum(1 for d in docs if d.get("status") == "Open"), "by_sector": sectors, "by_site": sites, "missing_equipment": equipment}
+    trend = [{"date": d, "count": daily[d]} for d in sorted(daily.keys())]
+    return {"total_alerts": len(filtered), "open_alerts": sum(1 for d in filtered if d.get("status") == "Open"), "by_sector": sectors, "by_site": sites, "missing_equipment": equipment, "by_shift": shifts, "daily_trend": trend}
 def report_rows(docs):
     rows = []
     for d in docs: rows.append([d.get("timestamp", ""), d.get("worker_name", ""), d.get("employee_number", ""), d.get("sector", ""), d.get("worksite", "Main Site"), ", ".join(d.get("missing_equipment", [])), d.get("status", "")])
@@ -146,5 +230,9 @@ async def pdf_report(_user=Depends(require_role("Supervisor"))):
 
 app = FastAPI(title="SafeGuard PPE API"); app.include_router(api_router); app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","), allow_methods=["*"], allow_headers=["*"])
 logging.basicConfig(level=logging.INFO)
+@app.on_event("startup")
+async def startup_storage():
+    key = init_storage()
+    logging.getLogger(__name__).info("Storage %s", "ready" if key else "unavailable (evidence uploads will be skipped)")
 @app.on_event("shutdown")
 async def shutdown_db_client(): client.close()

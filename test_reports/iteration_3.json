@@ -1,0 +1,58 @@
+{
+  "summary": "Full backend + frontend regression for the Object Storage evidence and Analytics time-trend iteration. Backend: 28/28 pytest cases pass (auth, sectors, workers, alerts CRUD/PATCH, role gating, detections/frame evidence upload, /api/files auth+404, analytics date/shift filters, CSV/PDF). Frontend: analytics filter controls, trend block, evidence image rendering (storage path AND legacy http URL), acknowledge flow and report downloads all pass. Two frontend defects found: (1) the canvas-taint crash on the default Monitor preview image from iteration_2 is STILL NOT FIXED and hard-blocks the page with a full-screen dev overlay; (2) the Analytics Reset button clears the inputs but re-queries with the stale filters (stale-closure bug), so charts stay filtered.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/files/{path}", "issue": "No ownership/authorization scoping - any valid JWT (Operator or Supervisor) can read ANY evidence object path, and the path is unvalidated (no prefix check that it starts with APP_NAME/evidence/). Also accepts the JWT as a ?auth= query param, which leaks the bearer token into ingress/proxy access logs and browser history."},
+      {"endpoint": "GET /api/analytics", "issue": "start_date/end_date compare ISO strings lexicographically against stored timestamps. Seeded/legacy docs stored with a 'Z' suffix vs '+00:00' offset would sort incorrectly. Works today because all writes use the same isoformat(), but it is fragile - store real BSON datetimes or normalise the format."},
+      {"endpoint": "GET /api/analytics", "issue": "Invalid start_date/end_date values (e.g. 'garbage') are silently ignored and return unfiltered data with HTTP 200 instead of a 400/422."},
+      {"endpoint": "POST /api/detections/frame", "issue": "Storage upload is a blocking synchronous `requests.put` inside an async endpoint - it blocks the event loop for the whole upload (observed ~1-2s). Should use httpx.AsyncClient or run_in_threadpool. Same applies to init_storage/get_object."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Monitor (App.js line 24, run())", "issue": "CRITICAL REGRESSION - NOT FIXED from iteration_2. Clicking 'Run YOLO detection' while the default preview image is loaded throws an uncaught SecurityError ('Failed to execute toBlob on HTMLCanvasElement: Tainted canvases may not be exported'). No POST /api/detections/frame is sent, no detection-result renders, and CRA's #webpack-dev-server-client-overlay iframe covers the entire viewport so EVERY subsequent click on the page is intercepted (Playwright: 'iframe intercepts pointer events'). The attempted fix in App.js line 15 (window 'error'/'unhandledrejection' listeners calling preventDefault on messages containing 'tainted') does not work: the exception is thrown synchronously inside img.onload, so the `new Promise` in run() never settles and `detect()` is never invoked, and CRA's overlay uses its own error hook that preventDefault does not suppress.", "selector": "[data-testid=run-detection-button]", "priority": "CRITICAL"},
+      {"component": "Analytics reset (App.js line 43)", "issue": "Reset button visually clears the date/shift inputs but re-fetches with the STALE filters. Reproduced: applied 1990-01-01..1990-01-02 (Total alerts 0), clicked Reset -> inputs became empty but the network request was still 'GET /api/analytics?start_date=1990-01-01T00:00:00.000Z&end_date=1990-01-02T23:59:59.999Z' and Total alerts stayed 0 instead of returning to the baseline 8. RCA: `reset()` does `setFilters({...}); setTimeout(load, 0)` - the `load` reference captured in setTimeout is the closure from the pre-reset render, so it reads the old `filters`. Fix: call the API with explicit params, e.g. `const load = async (f = filters) => {...}` and `reset()` -> `setFilters(blank); load(blank);`.", "selector": "[data-testid=analytics-reset-button]", "priority": "HIGH"}
+    ],
+    "integration_issues": [
+      {"flow": "Monitor detection on default image", "issue": "Detection request never reaches the backend for the default (external Unsplash) preview; only an uploaded frame (blob: URL) works. Root fix: host the default preview as a same-origin/local asset, set img.crossOrigin='anonymous', and wrap the canvas/toBlob work in try/catch that rejects the promise so detect()'s error path renders a user-visible message.", "affected_selectors": ["[data-testid=run-detection-button]", "[data-testid=detection-result]", "[data-testid=monitor-preview-image]"]},
+      {"flow": "Analytics data fetch", "issue": "Analytics `load()` has no try/catch and no error state - a failing /api/analytics leaves the component stuck on 'Loading analytics...' forever plus an unhandled promise rejection. Every API call should have loading/error handling."}
+    ],
+    "design_issues": [
+      {"screen": "Site analytics filters", "issues": ["FROM/TO use raw native <input type=date> browser pickers (mm/dd/yyyy) which visually clash with the app's dark custom design system; consider a styled date field/calendar."]},
+      {"screen": "Monitor", "issues": ["No loading/spinner state on 'Run YOLO detection'; the button stays idle-looking while the (1-2s) storage upload + inference round-trip happens, so the click feels unresponsive."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/backend/tests/seed_evidence_alert.py",
+    "/app/test_reports/pytest/pytest_results_iter3.xml"
+  ],
+  "action_items": [
+    "CRITICAL: Fix the Monitor canvas-taint crash properly - use a same-origin default preview image (or crossOrigin='anonymous' + a CORS-enabled asset) and wrap drawImage/toBlob in try/catch that rejects the promise so detect() surfaces an error instead of hanging. Remove the ineffective global error-suppression hack in App.js line 15.",
+    "HIGH: Fix the Analytics Reset stale-closure bug - pass the new filter object into load() instead of relying on setTimeout(load, 0).",
+    "Add loading/error states around the Analytics fetch (currently sticks on 'Loading analytics...' if the call fails).",
+    "Scope /api/files/{path} to the requesting user (or at minimum validate the path prefix) and prefer a short-lived signed token over passing the full JWT in a query string.",
+    "Make init_storage/put_object/get_object non-blocking (httpx.AsyncClient or run_in_threadpool) so uploads don't stall the FastAPI event loop.",
+    "Return 400 for unparseable start_date/end_date on /api/analytics instead of silently ignoring them."
+  ],
+  "critical_code_review_comments": [
+    "App.js line 24: the Monitor camera useEffect has NO dependency array, so the 3-second setInterval is torn down and recreated on every single render - this makes the continuous-analysis cadence non-deterministic. Add [cameraOn] as deps.",
+    "App.js line 15: suppressing 'tainted' canvas errors via window error listeners is masking a real bug, not fixing it - the promise in run() still never resolves, leaving the button permanently dead.",
+    "server.py detect_frame: alert creation is gated on model_ready on the FRONTEND only; the backend uploads evidence for every frame with missing equipment. With model_ready always false this means every uploaded frame writes an orphan object to storage that no alert ever references - consider cleaning up or gating the upload.",
+    "server.py: sync `requests` calls (init_storage/put_object/get_object) inside async endpoints block the event loop.",
+    "server.py: analytics does date filtering with ISO string comparison in Mongo; store timestamps as native datetimes for correct range queries and index them (currently a full to_list(20000) scan)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py",
+    "/app/backend/tests/seed_evidence_alert.py",
+    "/app/test_reports/iteration_3.json"
+  ],
+  "success_rate": {"backend": "100% (28/28 pytest cases)", "frontend": "80% (8/10 checks; default-image detection and analytics Reset failed)"},
+  "seed_data_creation": "Created via API for verification: several TEST_ workers/alerts, one alert (id d86f6249-8a90-42f1-9444-b2c9c4457675) whose captured_image is a real Object Storage evidence path (200x120 red JPEG), and one legacy alert (id 0af2652a-410c-44db-bf7e-e700ba9a557f) with an http captured_image URL. Both remain in the DB for further evidence-rendering regression checks.",
+  "should_call_test_agent_after_fix": true,
+  "should_main_agent_self_test": false,
+  "test_credentials": "Operator: operator@safeguard.demo / Operator#2026 ; Supervisor: supervisor@safeguard.demo / Supervisor#2026 (from /app/memory/test_credentials.md, both valid)",
+  "context_for_next_testing_agent": "backend_test.py is now a full authenticated pytest suite (28 cases) covering auth, sectors, workers, alerts, role gating, detections/frame evidence upload + /api/files download (byte-for-byte match, 401 unauth, 401 bad token, 404 missing), analytics shape/shift/date filters, and CSV/PDF. All pass - run it first as regression. VERIFIED WORKING on the frontend: supervisor login, analytics filter controls + shift/date params sent correctly + trend-block empty & populated states, evidence image rendering for BOTH storage paths (via /api/files?auth=) and legacy http URLs (browser naturalWidth confirmed), acknowledge->close status transition, CSV/PDF downloads, operator role nav gating (no analytics/supervisor/reports nav), and operator UPLOAD->run-detection (returns evidence_path, detection-result shows 'Model not ready / Missing: Helmet, Vest, Gloves, Boots', 0 alert POSTs as expected). STILL BROKEN: clicking run-detection-button WITHOUT uploading (default image) crashes with a tainted-canvas SecurityError and the CRA overlay iframe then blocks all clicks - always upload a frame first, or test this specific case in isolation. Analytics Reset does not actually reset the query.",
+  "rca_of_the_issue": "1) Tainted canvas: imageFallback is an external Unsplash URL. Monitor.run() creates `new Image()` without crossOrigin, draws it into a canvas, then calls canvas.toBlob(). The canvas is origin-tainted so toBlob throws SecurityError synchronously inside img.onload. Because the throw happens inside the onload callback, the enclosing `new Promise` never resolves or rejects, so `detect(blob)` is never called - no request, no result, button permanently unresponsive. CRA's dev overlay then renders a full-viewport iframe that intercepts every pointer event. The iteration_2 mitigation (window error/unhandledrejection preventDefault) cannot help because the promise still never settles and CRA's overlay does not honour preventDefault. 2) Analytics Reset: `reset()` calls setFilters(blank) then setTimeout(load, 0); the `load` function object handed to setTimeout is the one created during the current (pre-state-update) render and closes over the OLD filters, so the refetch reuses the stale date range."
+}

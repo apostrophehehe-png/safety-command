@@ -27,6 +27,13 @@ Build a safety construction app that detects people without safety equipment, ca
 
 ## What's been implemented
 
+### 2026-08-29
+- Added Emergent Object Storage integration: violation frames are uploaded to durable object storage and a signed evidence path is stored on each alert.
+- Added `/api/files/{path}` endpoint with JWT auth (header or `?auth=` query) so `<img>` tags can render evidence directly from storage.
+- Added time-trend analytics: `/api/analytics` now accepts `start_date`, `end_date`, and `shift` (Morning/Afternoon/Night) query params and returns `by_shift` and `daily_trend` in addition to sector/site/equipment counts.
+- Supervisor UI: date-range and shift filters on Site analytics, with Apply/Reset and a daily-trend chart.
+- Fixed the Monitor "Run detection" crash on the default preview (CORS-safe canvas capture with proper error surfacing) and the Analytics Reset stale-closure bug.
+
 ### 2026-05-04
 - Replaced starter placeholder with SafeGuard tactical industrial UI.
 - Added all ten sector checklists and responsive monitoring workspace.
