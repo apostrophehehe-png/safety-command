@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-import bcrypt, csv, io, jwt, logging, os, requests, uuid
+import asyncio, bcrypt, csv, io, jwt, logging, os, re, requests, uuid
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -22,6 +22,13 @@ APP_NAME = os.environ.get("APP_NAME", "safeguard")
 STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
 STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
 EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+RESEND_API_KEY = (os.environ.get("RESEND_API_KEY") or "").strip()
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "onboarding@resend.dev")
+TWILIO_SID = (os.environ.get("TWILIO_ACCOUNT_SID") or "").strip()
+TWILIO_TOKEN = (os.environ.get("TWILIO_AUTH_TOKEN") or "").strip()
+TWILIO_FROM = (os.environ.get("TWILIO_PHONE_NUMBER") or "").strip()
+def email_configured(): return bool(RESEND_API_KEY)
+def sms_configured(): return bool(TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM)
 storage_key = None
 security = HTTPBearer(auto_error=False)
 api_router = APIRouter(prefix="/api")
@@ -75,6 +82,12 @@ class RegisterInput(BaseModel):
 class FrameResult(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str; sector: str; worksite: str; detections: list; missing_equipment: List[str]; model_ready: bool; evidence_path: Optional[str] = None
+class NotificationSettings(BaseModel):
+    digest_emails: List[str] = []; sms_numbers: List[str] = []; sms_enabled: bool = True; digest_enabled: bool = True
+DEFAULT_NOTIFY = {"digest_emails": [], "sms_numbers": [], "sms_enabled": True, "digest_enabled": True}
+async def get_notify_settings():
+    doc = await db.settings.find_one({"key": "notifications"}, {"_id": 0}) or {}
+    return {k: doc.get(k, v) for k, v in DEFAULT_NOTIFY.items()}
 
 def now_iso(): return datetime.now(timezone.utc).isoformat()
 def clean_datetime(doc, key):
@@ -124,7 +137,9 @@ async def get_workers(_user=Depends(require_role("Operator", "Supervisor"))):
     return [clean_datetime(d, "registered_at") for d in docs]
 @api_router.post("/alerts", response_model=Alert)
 async def create_alert(input: AlertCreate, _user=Depends(require_role("Operator", "Supervisor"))):
-    alert = Alert(**input.model_dump()); doc = alert.model_dump(); doc["timestamp"] = doc["timestamp"].isoformat(); await db.alerts.insert_one(doc); return alert
+    alert = Alert(**input.model_dump()); doc = alert.model_dump(); doc["timestamp"] = doc["timestamp"].isoformat(); await db.alerts.insert_one(doc)
+    asyncio.create_task(send_sms_for_alert(alert))
+    return alert
 @api_router.get("/alerts", response_model=List[Alert])
 async def get_alerts(_user=Depends(require_role("Operator", "Supervisor"))):
     docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000); return [clean_datetime(d, "timestamp") for d in docs]
@@ -176,6 +191,126 @@ async def download_file(path: str, auth: Optional[str] = Query(None), authorizat
     data, content_type = get_object(path)
     if not data: raise HTTPException(404, "Evidence not found")
     return Response(content=data, media_type=content_type or "image/jpeg")
+@api_router.get("/worksites")
+async def worksites(_user=Depends(require_role("Operator", "Supervisor"))):
+    a = await db.alerts.distinct("worksite"); w = await db.workers.distinct("worksite")
+    return sorted({s for s in a + w if s})
+
+@api_router.get("/settings/notifications")
+async def read_notifications(_user=Depends(require_role("Supervisor"))):
+    s = await get_notify_settings()
+    return {**s, "email_configured": email_configured(), "sms_configured": sms_configured()}
+@api_router.put("/settings/notifications")
+async def save_notifications(input: NotificationSettings, _user=Depends(require_role("Supervisor"))):
+    await db.settings.update_one({"key": "notifications"}, {"$set": {"key": "notifications", **input.model_dump()}}, upsert=True)
+    return {**input.model_dump(), "email_configured": email_configured(), "sms_configured": sms_configured()}
+
+def send_sms_sync(numbers, body):
+    from twilio.rest import Client
+    tw = Client(TWILIO_SID, TWILIO_TOKEN)
+    for num in numbers:
+        try: tw.messages.create(to=num, from_=TWILIO_FROM, body=body)
+        except Exception as exc: logging.getLogger(__name__).warning("SMS to %s failed: %s", num, exc)
+async def send_sms_for_alert(alert: Alert):
+    try:
+        if not sms_configured(): return
+        s = await get_notify_settings()
+        if not s["sms_enabled"] or not s["sms_numbers"]: return
+        body = f"SafeGuard ALERT: {alert.worker_name} (#{alert.employee_number}) at {alert.worksite} missing {', '.join(alert.missing_equipment)} [{alert.sector}]"
+        await asyncio.to_thread(send_sms_sync, s["sms_numbers"], body)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("SMS escalation failed: %s", exc)
+
+async def build_digest_stats():
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    docs = await db.alerts.find({"timestamp": {"$gte": since}}, {"_id": 0}).to_list(20000)
+    offenders, equipment, sites = {}, {}, {}
+    for d in docs:
+        name = f"{d.get('worker_name', 'Unknown')} (#{d.get('employee_number', '-')})"
+        offenders[name] = offenders.get(name, 0) + 1
+        site = d.get("worksite", "Main Site"); sites[site] = sites.get(site, 0) + 1
+        for item in d.get("missing_equipment", []): equipment[item] = equipment.get(item, 0) + 1
+    top = lambda m: sorted(m.items(), key=lambda kv: -kv[1])[:5]
+    return {"total": len(docs), "open": sum(1 for d in docs if d.get("status") == "Open"), "offenders": top(offenders), "equipment": top(equipment), "sites": top(sites)}
+def digest_html(stats):
+    def rows(pairs): return "".join(f"<tr><td style='padding:6px 12px;border-bottom:1px solid #eee'>{n}</td><td style='padding:6px 12px;border-bottom:1px solid #eee;text-align:right'><b>{c}</b></td></tr>" for n, c in pairs) or "<tr><td style='padding:6px 12px;color:#888'>No data this week</td></tr>"
+    def block(title, pairs): return f"<h3 style='margin:18px 0 6px;font-family:Arial'>{title}</h3><table style='border-collapse:collapse;width:100%;font-family:Arial;font-size:13px'>{rows(pairs)}</table>"
+    return f"<div style='max-width:560px;margin:auto'><h2 style='font-family:Arial'>SafeGuard weekly PPE digest</h2><p style='font-family:Arial;font-size:14px'>Past 7 days: <b>{stats['total']}</b> PPE alerts, <b>{stats['open']}</b> still open.</p>{block('Top offenders', stats['offenders'])}{block('Most missed equipment', stats['equipment'])}{block('Alerts by worksite', stats['sites'])}</div>"
+async def send_digest_email():
+    s = await get_notify_settings()
+    if not email_configured(): return {"sent": False, "message": "Add RESEND_API_KEY to backend/.env to enable digest emails"}
+    if not s["digest_emails"]: return {"sent": False, "message": "Add at least one supervisor email in notification settings"}
+    import resend
+    resend.api_key = RESEND_API_KEY
+    stats = await build_digest_stats()
+    params = {"from": SENDER_EMAIL, "to": s["digest_emails"], "subject": f"SafeGuard weekly PPE digest - {stats['total']} alerts", "html": digest_html(stats)}
+    try:
+        result = await asyncio.to_thread(resend.Emails.send, params)
+        return {"sent": True, "message": f"Digest sent to {', '.join(s['digest_emails'])}", "email_id": result.get("id")}
+    except Exception as exc:
+        return {"sent": False, "message": f"Email send failed: {exc}"}
+@api_router.post("/digest/send")
+async def send_digest_now(_user=Depends(require_role("Supervisor"))):
+    result = await send_digest_email()
+    if not result["sent"]: raise HTTPException(400, result["message"])
+    return result
+@api_router.get("/digest/preview")
+async def digest_preview(_user=Depends(require_role("Supervisor"))):
+    return await build_digest_stats()
+async def digest_scheduler():
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            if now.weekday() == 0 and now.hour >= 7 and email_configured():
+                s = await get_notify_settings()
+                week = now.strftime("%G-%V")
+                doc = await db.settings.find_one({"key": "notifications"}) or {}
+                if s["digest_enabled"] and s["digest_emails"] and doc.get("digest_last_week") != week:
+                    result = await send_digest_email()
+                    if result["sent"]: await db.settings.update_one({"key": "notifications"}, {"$set": {"digest_last_week": week}}, upsert=True)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Digest scheduler error: %s", exc)
+        await asyncio.sleep(1800)
+
+@api_router.post("/model/upload/chunk")
+async def upload_model_chunk(upload_id: str, chunk_index: int, file: UploadFile = File(...), _user=Depends(require_role("Supervisor"))):
+    if not re.fullmatch(r"[A-Za-z0-9-]{4,64}", upload_id): raise HTTPException(400, "Invalid upload id")
+    data = await file.read()
+    result = await asyncio.to_thread(put_object, f"{APP_NAME}/uploads/{upload_id}/{chunk_index}", data, "application/octet-stream")
+    if not result: raise HTTPException(503, "Object storage unavailable, try again shortly")
+    return {"received": chunk_index, "size": len(data)}
+@api_router.post("/model/upload/complete")
+async def upload_model_complete(upload_id: str, filename: str, total_chunks: int, _user=Depends(require_role("Supervisor"))):
+    if not re.fullmatch(r"[A-Za-z0-9-]{4,64}", upload_id): raise HTTPException(400, "Invalid upload id")
+    if not filename.lower().endswith(".pt"): raise HTTPException(400, "Model file must be a .pt checkpoint")
+    if not 1 <= total_chunks <= 500: raise HTTPException(400, "Invalid chunk count")
+    parts = []
+    for i in range(total_chunks):
+        data, _ct = await asyncio.to_thread(get_object, f"{APP_NAME}/uploads/{upload_id}/{i}")
+        if not data: raise HTTPException(400, f"Missing uploaded chunk {i}")
+        parts.append(data)
+    raw = b"".join(parts)
+    if raw[:2] != b"PK": raise HTTPException(400, "This file does not look like a valid PyTorch .pt checkpoint")
+    check_path = Path(MODEL_PATH).parent / f"check_{upload_id}.pt"
+    check_path.parent.mkdir(parents=True, exist_ok=True)
+    check_path.write_bytes(raw)
+    def validate_yolo(path):
+        from ultralytics import YOLO
+        YOLO(path)
+    try: await asyncio.to_thread(validate_yolo, str(check_path))
+    except Exception as exc:
+        check_path.unlink(); raise HTTPException(400, f"Checkpoint failed to load as a YOLO model: {str(exc)[:200]}")
+    check_path.replace(Path(MODEL_PATH))
+    await asyncio.to_thread(put_object, f"{APP_NAME}/models/ppe.pt", raw, "application/octet-stream")
+    for i in range(total_chunks):
+        await asyncio.to_thread(put_object, f"{APP_NAME}/uploads/{upload_id}/{i}", b"", "application/octet-stream")
+    return {"ready": True, "model_path": MODEL_PATH, "size": Path(MODEL_PATH).stat().st_size, "message": "PPE model installed - real detection is now active"}
+
+def site_query(worksite: Optional[str]):
+    if not worksite: return {}
+    if worksite == "Main Site": return {"$or": [{"worksite": "Main Site"}, {"worksite": {"$exists": False}}, {"worksite": None}]}
+    return {"worksite": worksite}
+
 SHIFT_HOURS = {"Morning": (6, 14), "Afternoon": (14, 22), "Night": (22, 6)}
 def shift_of(dt: datetime) -> str:
     h = dt.hour
@@ -188,8 +323,9 @@ def parse_dt(value: Optional[str]) -> Optional[datetime]:
     except ValueError: return None
 
 @api_router.get("/analytics")
-async def analytics(start_date: Optional[str] = None, end_date: Optional[str] = None, shift: Optional[str] = None, _user=Depends(require_role("Supervisor"))):
+async def analytics(start_date: Optional[str] = None, end_date: Optional[str] = None, shift: Optional[str] = None, worksite: Optional[str] = None, _user=Depends(require_role("Supervisor"))):
     query = {}
+    if worksite: query.update(site_query(worksite))
     start_dt = parse_dt(start_date); end_dt = parse_dt(end_date)
     if start_dt or end_dt:
         query["timestamp"] = {}
@@ -216,13 +352,13 @@ def report_rows(docs):
     for d in docs: rows.append([d.get("timestamp", ""), d.get("worker_name", ""), d.get("employee_number", ""), d.get("sector", ""), d.get("worksite", "Main Site"), ", ".join(d.get("missing_equipment", [])), d.get("status", "")])
     return rows
 @api_router.get("/reports/alerts.csv")
-async def csv_report(_user=Depends(require_role("Supervisor"))):
-    docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(10000); out = io.StringIO(); writer = csv.writer(out); writer.writerow(["Timestamp", "Worker", "Employee Number", "Sector", "Worksite", "Missing Equipment", "Status"]); writer.writerows(report_rows(docs)); return StreamingResponse(iter([out.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=safeguard-alerts.csv"})
+async def csv_report(worksite: Optional[str] = None, _user=Depends(require_role("Supervisor"))):
+    docs = await db.alerts.find(site_query(worksite), {"_id": 0}).sort("timestamp", -1).to_list(10000); out = io.StringIO(); writer = csv.writer(out); writer.writerow(["Timestamp", "Worker", "Employee Number", "Sector", "Worksite", "Missing Equipment", "Status"]); writer.writerows(report_rows(docs)); return StreamingResponse(iter([out.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=safeguard-alerts.csv"})
 @api_router.get("/reports/alerts.pdf")
-async def pdf_report(_user=Depends(require_role("Supervisor"))):
+async def pdf_report(worksite: Optional[str] = None, _user=Depends(require_role("Supervisor"))):
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfgen import canvas
-    docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000); stream = io.BytesIO(); pdf = canvas.Canvas(stream, pagesize=letter); y = 760; pdf.setFont("Helvetica-Bold", 16); pdf.drawString(42, y, "SafeGuard PPE Incident Report"); y -= 28; pdf.setFont("Helvetica", 8)
+    docs = await db.alerts.find(site_query(worksite), {"_id": 0}).sort("timestamp", -1).to_list(1000); stream = io.BytesIO(); pdf = canvas.Canvas(stream, pagesize=letter); y = 760; pdf.setFont("Helvetica-Bold", 16); pdf.drawString(42, y, "SafeGuard PPE Incident Report"); y -= 28; pdf.setFont("Helvetica", 8)
     for row in report_rows(docs):
         pdf.drawString(42, y, " | ".join(str(v) for v in row)[:125]); y -= 14
         if y < 45: pdf.showPage(); y = 760; pdf.setFont("Helvetica", 8)
@@ -234,5 +370,11 @@ logging.basicConfig(level=logging.INFO)
 async def startup_storage():
     key = init_storage()
     logging.getLogger(__name__).info("Storage %s", "ready" if key else "unavailable (evidence uploads will be skipped)")
+    if not Path(MODEL_PATH).exists():
+        data, _ct = await asyncio.to_thread(get_object, f"{APP_NAME}/models/ppe.pt")
+        if data:
+            Path(MODEL_PATH).parent.mkdir(parents=True, exist_ok=True); Path(MODEL_PATH).write_bytes(data)
+            logging.getLogger(__name__).info("PPE model restored from object storage")
+    asyncio.create_task(digest_scheduler())
 @app.on_event("shutdown")
 async def shutdown_db_client(): client.close()

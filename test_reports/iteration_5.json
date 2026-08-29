@@ -1,0 +1,50 @@
+{
+  "summary": "Full backend + frontend test of the 4 new features (site selector, weekly digest via Resend, Twilio SMS escalation, chunked PPE model upload) plus regression. Backend: 45 pytest cases (existing backend_test.py 28 + new test_new_features.py 17) -> 44 passed, 1 failed (legacy-worksite filter mismatch). Frontend: supervisor nav 'Alerts & model' present, operator gated out (nav hidden + 403 on all 4 supervisor endpoints), settings save/persist, digest graceful-disabled message, KEY MISSING/KEYS MISSING/NOT INSTALLED pills, analytics worksite dropdown+Apply+Reset, incident-report worksite dropdown with scoped CSV (3 lines, no other-site leakage) and PDF, unfiltered CSV, chunked model upload from the UI (7MB fake zip .pt -> 3 chunks -> MODEL READY) and rejection of a non-zip .pt with the correct 400 message. CLEANUP DONE: /app/backend/models/ppe.pt deleted, object-storage mirror reset to empty bytes and backend restarted -> /api/model/status ready:false, so the app is back in mock state. Notification settings restored to digest_emails=['boss@site.com'], sms_numbers=[], both toggles on.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/analytics?worksite= , /api/reports/alerts.csv?worksite=", "issue": "Legacy alerts stored without a `worksite` field are displayed as 'Main Site' in unfiltered by_site (Main Site=9 of 13) but the filter uses an exact match, so selecting 'Main Site' returns only 5. Sum of per-site totals (12) != unfiltered total (16 at final run). Fix: backfill worksite on legacy docs or match {$in:[site]} plus {worksite:{$exists:false}} when site == default 'Main Site'."},
+      {"endpoint": "POST /api/model/upload/complete", "issue": "Validation is filename + 2-byte PK magic only; any zip renamed .pt installs and /api/model/status then reports ready:true while /api/detections/frame still returns model_ready:false (YOLO load fails, logged as warning). Consider validating the checkpoint loads (ultralytics YOLO(path)) before install, and/or deriving model/status from a successful load."},
+      {"endpoint": "startup restore", "issue": "Deleting only the local /app/backend/models/ppe.pt is not enough - the startup hook restores from the object-storage mirror, so the fake model reappeared after a hot reload during testing. Documented workaround/script added: /app/backend/tests/reset_model_storage.py (writes empty object + removes local file)."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "SettingsPage", "issue": "Typed input can be clobbered: the mount fetch of /api/settings/notifications fires twice (React StrictMode) and the late response re-runs setEmails/setNumbers, wiping text typed in the first ~1s after the card renders. Reproduced: filling digest-emails-input immediately after render left the old value 'boss@site.com' and the PUT body contained the old value while the save banner still said 'Notification settings saved'. Waiting ~3s before typing works. Fix: only seed the inputs on first load (ref/initialized guard) or drop the duplicate fetch.", "selector": "[data-testid=\"digest-emails-input\"]", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Alerts & model (settings)", "issues": ["Success feedback for model upload uses the same red/warning-tinted .inline-note styling as errors ('PPE model installed - real detection is now active' looks like a failure); use a green/success variant", "Digest/SMS card notes are the only place the required env keys are named - fine, but the 'Send digest now' failure text lands in the same red note style with no distinction from a real error"]},
+      {"screen": "Site analytics filters", "issues": ["FROM/TO use the native browser date input (mm/dd/yyyy) instead of a styled calendar component; inconsistent with the rest of the dark themed UI (pre-existing)"]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_new_features.py",
+    "/app/backend/tests/backend_test.py",
+    "/app/backend/tests/reset_model_storage.py",
+    "/app/test_reports/pytest/iter5_final.xml"
+  ],
+  "action_items": [
+    "Fix legacy-worksite filter mismatch (backfill `worksite` on old alert docs or make the ?worksite= query include docs missing the field when the default site is selected) - analytics chart and filtered totals currently disagree.",
+    "Guard SettingsPage inputs against the late/duplicate settings fetch overwriting user-typed emails/phone numbers (silent data loss with a success banner).",
+    "Optional: validate the uploaded .pt actually loads with YOLO before installing, so the MODEL READY pill can't be true while inference is still mocked.",
+    "Optional: use success (green) styling for the model-upload/digest success notes."
+  ],
+  "critical_code_review_comments": [
+    "SettingsPage useEffect seeds local input state from the fetch response with no 'already initialized' guard -> any later refetch overwrites in-progress user input.",
+    "server.py:293 tmp.replace(MODEL_PATH) installs the checkpoint before any deeper validation; only 2 magic bytes are checked, so a corrupt file silently degrades detection to mock while the UI claims MODEL READY.",
+    "Analytics/report worksite filters use exact equality on a field that is optional in older documents; the display path uses d.get('worksite','Main Site') - the two paths must use the same rule.",
+    "Both server.py and App.js are written as extremely long single-line statements; functionally fine but hard to review/maintain - consider normal formatting."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_new_features.py (new)",
+    "/app/backend/tests/reset_model_storage.py (new helper: resets object-storage model mirror + removes local ppe.pt)"
+  ],
+  "success_rate": {"backend": "97.8% (44/45 pytest)", "frontend": "95% (all new-feature and regression flows pass; 1 input-clobber race)"},
+  "seed_data_creation": "Created worker 'TEST Iter5 Worker' (#TEST-IT5-<ts>) via UI and 'TEST Iter5 Site' worksite; 3 detection frames (2 while the fake model was installed, model_ready=false, no alerts created); acknowledged+closed one pre-existing open alert (open count 6 -> 5). Notification settings restored to boss@site.com / no SMS numbers / both toggles on. No fake model left installed.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "supervisor@safeguard.demo / Supervisor#2026, operator@safeguard.demo / Operator#2026",
+  "context_for_next_testing_agent": "New backend suite is /app/backend/tests/test_new_features.py (worksites, settings, digest, worksite filters, chunked model upload with self-cleanup). Run with `-n 0` from /app/backend. IMPORTANT: the model-upload test mirrors the fake .pt to object storage, so after running it execute `python tests/reset_model_storage.py` (and restart backend) or a hot reload will restore the fake model and make model/status ready:true, failing 3 tests. The only expected failure is TestWorksiteFilters::test_analytics_worksite_filter (legacy alerts without a worksite field). RESEND/TWILIO keys are intentionally empty - KEY MISSING pills and the 400 digest message are correct behavior. When testing SettingsPage inputs in Playwright, wait ~3s after the card renders before typing (see reported race).",
+  "rca_of_the_issue": "1) Worksite mismatch: db.alerts contains 4 pre-feature documents with no `worksite` key; read paths default them to 'Main Site' (d.get('worksite','Main Site')) while the filter path sets query['worksite']=<site>, an exact match that never matches a missing field -> per-site totals under-count. 2) Settings input clobber: SettingsPage's mount effect is double-invoked under React StrictMode; the second /api/settings/notifications response resolves after the user has begun typing and re-seeds `emails`/`numbers` from the server payload, discarding the typed value while the subsequent PUT sends the stale value and still shows a success banner."
+}

@@ -27,6 +27,14 @@ Build a safety construction app that detects people without safety equipment, ca
 
 ## What's been implemented
 
+### 2026-06 (this session)
+- Site Selector: worksite dropdown on Site Analytics and Incident Reports; backend `?worksite=` filter on `/api/analytics`, `/api/reports/alerts.csv`, `/api/reports/alerts.pdf`; new `GET /api/worksites`. Legacy alerts without a worksite field are counted under "Main Site" consistently in both display and filter paths (`site_query` helper).
+- Weekly Digest Email (Resend): supervisor "Alerts & model" settings page; `GET/PUT /api/settings/notifications` (digest emails, SMS numbers, toggles); `POST /api/digest/send` (send now), `GET /api/digest/preview`; background scheduler sends every Monday >= 07:00 UTC (dedup by ISO week in settings doc). GRACEFULLY DISABLED until `RESEND_API_KEY` is set in backend/.env (`SENDER_EMAIL` defaults to onboarding@resend.dev).
+- SMS Escalation (Twilio): `POST /api/alerts` fires background SMS to configured supervisor numbers on every new PPE breach. GRACEFULLY DISABLED until `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` are set in backend/.env. Settings page shows CONFIGURED / KEYS MISSING pills.
+- PPE Model Upload: chunked browser upload (3MB chunks) from the settings page; chunks are staged in Emergent Object Storage (`safeguard/uploads/{id}/{n}`), assembled on complete, validated (.pt extension, zip magic bytes, AND ultralytics YOLO load test) before installing at `/app/backend/models/ppe.pt`; the model is mirrored to Object Storage (`safeguard/models/ppe.pt`) and auto-restored at startup if the local file is missing.
+- Fixed SettingsPage StrictMode race that could clobber typed input; success notes use green styling (.inline-note.ok).
+- Tested: iteration_5.json (44/45 backend, all frontend flows) + all reported issues fixed and re-verified (worksite filter parity, input clobber, invalid .pt rejected 400, real yolov8n.pt accepted then cleaned up).
+
 ### 2026-08-29
 - Added Emergent Object Storage integration: violation frames are uploaded to durable object storage and a signed evidence path is stored on each alert.
 - Added `/api/files/{path}` endpoint with JWT auth (header or `?auth=` query) so `<img>` tags can render evidence directly from storage.
@@ -51,16 +59,14 @@ Build a safety construction app that detects people without safety equipment, ca
 ## Prioritized backlog
 
 ### P0 — next tasks
-- Attach the trained PPE `.pt` checkpoint at `/app/backend/models/ppe.pt` and validate class labels against the sector equipment list.
+- User uploads the trained PPE `.pt` checkpoint (now possible from the supervisor "Alerts & model" page) and validates class labels against sector equipment lists.
+- User adds RESEND_API_KEY and/or TWILIO_* keys to backend/.env to activate digest emails and SMS escalation.
 - Tune continuous detection thresholds and temporal smoothing using real site footage.
-- Add camera frame capture and durable object storage for evidence images.
 
 ### P1
-- Add email/SMS escalation preferences for supervisors.
-- Add worker search and filtering in the directory.
-- Add alert filters and station identifiers.
+- Worker search and filtering in the directory.
+- Alert filters and station identifiers.
 
 ### P2
-- Add trend analytics by shift and time range.
-- Add configurable equipment requirements per site.
-- Add offline capture queue for low-connectivity worksites.
+- Configurable equipment requirements per site.
+- Offline capture queue for low-connectivity worksites.
