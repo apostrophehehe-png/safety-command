@@ -157,6 +157,9 @@ async def create_alert(input: AlertCreate, _user=Depends(require_role("Operator"
     alert = Alert(**input.model_dump())
     captured = parse_dt(input.captured_at)
     if captured: alert.timestamp = captured
+    cutoff = (alert.timestamp - timedelta(seconds=60)).isoformat()
+    existing = await db.alerts.find_one({"worker_name": alert.worker_name, "employee_number": alert.employee_number, "sector": alert.sector, "worksite": alert.worksite, "missing_equipment": alert.missing_equipment, "status": {"$ne": "Resolved"}, "timestamp": {"$gte": cutoff, "$lte": alert.timestamp.isoformat()}}, {"_id": 0})
+    if existing: return clean_datetime(existing, "timestamp")
     doc = alert.model_dump(); doc["timestamp"] = doc["timestamp"].isoformat(); await db.alerts.insert_one(doc)
     asyncio.create_task(send_sms_for_alert(alert))
     return alert
