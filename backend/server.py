@@ -67,21 +67,21 @@ def get_object(path: str):
     except Exception as exc:
         logging.getLogger(__name__).warning("Storage download failed: %s", exc); return None, None
 
-SECTORS = {"Construction": ["Helmet", "Vest", "Gloves", "Boots"], "Mining": ["Helmet", "Reflective Vest", "Respirator", "Goggles", "Boots"], "Oil & Gas": ["Helmet", "FR Clothing", "Gloves", "Goggles", "Face Shield", "Harness", "Gas Protection"], "Power/Electrical": ["Helmet", "Insulated PPE/Gloves", "Arc-Rated Clothing", "Safety Shoes"], "Welding/Metalwork": ["Welding Helmet", "Gloves", "Goggles", "Protective Clothing"], "Chemical Industry": ["Chemical Suit", "Gloves", "Goggles", "Respirator", "Face Shield", "Spill Protection"], "Pharmaceutical": ["Mask", "Hairnet", "Shoe Covers", "Hygiene Gear"], "Food Processing": ["Hairnet", "Gloves", "Mask/Apron", "Safety Shoes"], "Aviation/Ground Operations": ["High-Visibility Vest", "Hearing Protection", "Safety Shoes"], "Steel/Cement": ["Helmet", "Goggles", "Gloves", "Respirator", "Hearing & Heat Protection"]}
+SECTORS = {"Construction": ["Helmet", "Safety Vest", "Gloves", "Safety Boots"], "Mining": ["Helmet", "Reflective Vest", "Respirator", "Goggles", "Boots"], "Oil & Gas": ["Helmet", "FR Clothing", "Gloves", "Goggles", "Face Shield", "Harness", "Gas Protection"], "Power/Electrical": ["Helmet", "Insulated PPE/Gloves", "Arc-Rated Clothing", "Safety Shoes"], "Welding/Metalwork": ["Welding Helmet", "Gloves", "Goggles", "Protective Clothing"], "Chemical Industry": ["Chemical Suit", "Gloves", "Goggles", "Respirator", "Face Shield", "Spill Protection"], "Pharmaceutical": ["Mask", "Hairnet", "Shoe Covers", "Hygiene Gear"], "Food Processing": ["Hairnet", "Gloves", "Mask/Apron", "Safety Shoes"], "Aviation/Ground Operations": ["High-Visibility Vest", "Hearing Protection", "Safety Shoes"], "Steel/Cement": ["Helmet", "Goggles", "Gloves", "Respirator", "Hearing & Heat Protection"]}
 
 class WorkerCreate(BaseModel):
     name: str; employee_number: str; phone: str; sector: str; worksite: str = "Main Site"; photo_url: Optional[str] = None
 class Worker(WorkerCreate):
     id: str = Field(default_factory=lambda: str(uuid.uuid4())); registered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 class AlertCreate(BaseModel):
-    worker_name: str; employee_number: str; sector: str; worksite: str = "Main Site"; missing_equipment: List[str]; captured_image: Optional[str] = None
+    worker_name: str; employee_number: str; sector: str; worksite: str = "Main Site"; missing_equipment: List[str]; captured_image: Optional[str] = None; captured_at: Optional[str] = None
 class Alert(AlertCreate):
     id: str = Field(default_factory=lambda: str(uuid.uuid4())); status: str = "Open"; timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 class RegisterInput(BaseModel):
     email: str; password: str; role: str = "Operator"
 class FrameResult(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    id: str; sector: str; worksite: str; detections: list; missing_equipment: List[str]; model_ready: bool; evidence_path: Optional[str] = None
+    id: str; sector: str; worksite: str; detections: list; missing_equipment: List[str]; model_ready: bool; evidence_path: Optional[str] = None; persons: list = []; message: Optional[str] = None; frame_width: int = 0; frame_height: int = 0
 class NotificationSettings(BaseModel):
     digest_emails: List[str] = []; sms_numbers: List[str] = []; sms_enabled: bool = True; digest_enabled: bool = True
 DEFAULT_NOTIFY = {"digest_emails": [], "sms_numbers": [], "sms_enabled": True, "digest_enabled": True}
@@ -124,9 +124,26 @@ async def login(input: RegisterInput):
     user = await db.users.find_one({"email": input.email.lower().strip()}, {"_id": 0})
     if not user or not bcrypt.checkpw(input.password.encode(), user["password_hash"].encode()): raise HTTPException(401, "Incorrect email or password")
     return {"access_token": token_for(user), "role": user["role"], "email": user["email"]}
+@api_router.post("/auth/demo")
+async def demo_login(input: dict):
+    role = input.get("role") if input.get("role") in {"Operator", "Supervisor"} else "Operator"
+    email = f"{role.lower()}@safeguard.demo"
+    user = await db.users.find_one({"email": email}, {"_id": 0})
+    if not user:
+        user = {"id": str(uuid.uuid4()), "email": email, "password_hash": bcrypt.hashpw(uuid.uuid4().hex.encode(), bcrypt.gensalt()).decode(), "role": role, "disabled": False, "created_at": now_iso()}
+        await db.users.insert_one(dict(user))
+    return {"access_token": token_for(user), "role": user["role"], "email": user["email"]}
 @api_router.get("/auth/me")
 async def me(user=Depends(current_user)): return {"email": user["email"], "role": user["role"]}
 
+@api_router.post("/workers/photo")
+async def upload_worker_photo(file: UploadFile = File(...), _user=Depends(require_role("Operator", "Supervisor"))):
+    raw = await file.read()
+    if len(raw) > 5_000_000: raise HTTPException(413, "Photo too large (max 5MB)")
+    obj_path = f"{APP_NAME}/workers/{uuid.uuid4()}.jpg"
+    result = await asyncio.to_thread(put_object, obj_path, raw, file.content_type or "image/jpeg")
+    if not result: raise HTTPException(503, "Photo storage unavailable, try again shortly")
+    return {"path": result["path"]}
 @api_router.post("/workers", response_model=Worker)
 async def create_worker(input: WorkerCreate, _user=Depends(require_role("Operator", "Supervisor"))):
     if input.sector not in SECTORS: raise HTTPException(400, "Unknown sector")
@@ -137,23 +154,88 @@ async def get_workers(_user=Depends(require_role("Operator", "Supervisor"))):
     return [clean_datetime(d, "registered_at") for d in docs]
 @api_router.post("/alerts", response_model=Alert)
 async def create_alert(input: AlertCreate, _user=Depends(require_role("Operator", "Supervisor"))):
-    alert = Alert(**input.model_dump()); doc = alert.model_dump(); doc["timestamp"] = doc["timestamp"].isoformat(); await db.alerts.insert_one(doc)
+    alert = Alert(**input.model_dump())
+    captured = parse_dt(input.captured_at)
+    if captured: alert.timestamp = captured
+    doc = alert.model_dump(); doc["timestamp"] = doc["timestamp"].isoformat(); await db.alerts.insert_one(doc)
     asyncio.create_task(send_sms_for_alert(alert))
     return alert
 @api_router.get("/alerts", response_model=List[Alert])
 async def get_alerts(_user=Depends(require_role("Operator", "Supervisor"))):
     docs = await db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(1000); return [clean_datetime(d, "timestamp") for d in docs]
+@api_router.get("/alerts/stats")
+async def alert_stats(_user=Depends(require_role("Operator", "Supervisor"))):
+    docs = await db.alerts.find({}, {"_id": 0, "timestamp": 1, "status": 1}).to_list(20000)
+    today = datetime.now(timezone.utc).date()
+    def day_of(v):
+        dt = parse_dt(v) if isinstance(v, str) else v
+        return dt.date() if isinstance(dt, datetime) else None
+    violations_today = sum(1 for d in docs if day_of(d.get("timestamp")) == today)
+    unresolved = sum(1 for d in docs if d.get("status") not in {"Resolved", "Closed"})
+    dets = await db.detections.find({"model_ready": True}, {"_id": 0, "created_at": 1, "missing_equipment": 1}).to_list(20000)
+    dets_today = [d for d in dets if day_of(d.get("created_at")) == today]
+    compliant = sum(1 for d in dets_today if not d.get("missing_equipment"))
+    rate = round(compliant / len(dets_today) * 100) if dets_today else 100
+    return {"violations_today": violations_today, "unresolved": unresolved, "compliance_rate": rate, "scans_today": len(dets_today)}
 @api_router.patch("/alerts/{alert_id}", response_model=Alert)
 async def update_alert(alert_id: str, status: str, _user=Depends(require_role("Supervisor"))):
     doc = await db.alerts.find_one_and_update({"id": alert_id}, {"$set": {"status": status}}, return_document=ReturnDocument.AFTER, projection={"_id": 0})
     if not doc: raise HTTPException(404, "Alert not found")
     return clean_datetime(doc, "timestamp")
 
+class SiteRule(BaseModel):
+    worksite: str; sector: str; required_equipment: List[str] = []
+async def effective_requirements(sector: str, worksite: str):
+    rule = await db.site_rules.find_one({"worksite": worksite, "sector": sector}, {"_id": 0})
+    if rule and rule.get("required_equipment"): return rule["required_equipment"], True
+    return SECTORS[sector], False
+@api_router.get("/site-rules")
+async def list_site_rules(_user=Depends(require_role("Supervisor"))):
+    return await db.site_rules.find({}, {"_id": 0}).to_list(1000)
+@api_router.get("/site-rules/effective")
+async def effective_rule(worksite: str, sector: str, _user=Depends(require_role("Operator", "Supervisor"))):
+    if sector not in SECTORS: raise HTTPException(400, "Unknown sector")
+    required, custom = await effective_requirements(sector, worksite)
+    return {"worksite": worksite, "sector": sector, "required_equipment": required, "custom": custom}
+@api_router.put("/site-rules")
+async def save_site_rule(input: SiteRule, _user=Depends(require_role("Supervisor"))):
+    if input.sector not in SECTORS: raise HTTPException(400, "Unknown sector")
+    site = input.worksite.strip()
+    if not site: raise HTTPException(400, "Worksite is required")
+    items = [i.strip() for i in input.required_equipment if i.strip()]
+    if not items:
+        await db.site_rules.delete_one({"worksite": site, "sector": input.sector})
+        return {"worksite": site, "sector": input.sector, "required_equipment": SECTORS[input.sector], "custom": False}
+    await db.site_rules.update_one({"worksite": site, "sector": input.sector}, {"$set": {"worksite": site, "sector": input.sector, "required_equipment": items}}, upsert=True)
+    return {"worksite": site, "sector": input.sector, "required_equipment": items, "custom": True}
+
+AI_SECTORS = {"Construction"}
+ITEM_CLASSES = {"Helmet": {"helmet"}, "Safety Vest": {"safety-vest", "safety vest", "vest"}, "Gloves": {"gloves", "glove"}, "Safety Boots": {"shoes", "boots", "foot"}}
+def associate_ppe(detections, required):
+    persons = [d for d in detections if str(d["label"]).lower() == "person"]
+    gear = [d for d in detections if str(d["label"]).lower() != "person"]
+    results = []
+    for p in persons:
+        px1, py1, px2, py2 = p["box"]
+        worn = set()
+        for g in gear:
+            gx1, gy1, gx2, gy2 = g["box"]
+            ix = max(0.0, min(px2, gx2) - max(px1, gx1)); iy = max(0.0, min(py2, gy2) - max(py1, gy1))
+            area = max(1.0, (gx2 - gx1) * (gy2 - gy1))
+            if (ix * iy) / area >= 0.35: worn.add(str(g["label"]).lower())
+        missing = [item for item in required if not (ITEM_CLASSES.get(item, {item.lower()}) & worn)]
+        results.append({"box": p["box"], "confidence": p["confidence"], "missing": missing, "compliant": not missing})
+    return results
+
+_yolo = None
 def run_yolo(frame):
+    global _yolo
     if not Path(MODEL_PATH).exists(): return [], False
     try:
-        from ultralytics import YOLO
-        model = YOLO(MODEL_PATH); result = model.predict(frame, conf=0.4, imgsz=640, verbose=False)[0]; items = []
+        if _yolo is None:
+            from ultralytics import YOLO
+            _yolo = YOLO(MODEL_PATH)
+        result = _yolo.predict(frame, conf=0.35, imgsz=640, verbose=False)[0]; items = []
         for box in result.boxes:
             items.append({"label": result.names[int(box.cls[0])], "confidence": round(float(box.conf[0]), 3), "box": [round(float(v), 1) for v in box.xyxy[0].tolist()]})
         return items, True
@@ -162,23 +244,37 @@ def run_yolo(frame):
 @api_router.get("/model/status")
 async def model_status(_user=Depends(require_role("Operator", "Supervisor"))): return {"ready": Path(MODEL_PATH).exists(), "model_path": MODEL_PATH, "message": "Upload a trained PPE .pt checkpoint to enable real PPE inference" if not Path(MODEL_PATH).exists() else "PPE model ready"}
 @api_router.post("/detections/frame", response_model=FrameResult)
-async def detect_frame(sector: str, worksite: str = "Main Site", file: UploadFile = File(...), user=Depends(require_role("Operator", "Supervisor"))):
+async def detect_frame(sector: str, worksite: str = "Main Site", captured_at: Optional[str] = None, file: UploadFile = File(...), user=Depends(require_role("Operator", "Supervisor"))):
     if sector not in SECTORS: raise HTTPException(400, "Unknown sector")
     raw = await file.read()
     if len(raw) > 8_000_000: raise HTTPException(413, "Frame too large")
-    detections, ready = [], False
-    if Path(MODEL_PATH).exists():
+    detections, ready, persons, missing, message, fw, fh = [], False, [], [], None, 0, 0
+    if sector not in AI_SECTORS:
+        message = f"AI detection covers Construction in this version. {sector} runs in checklist-only mode."
+    elif not Path(MODEL_PATH).exists():
+        message = "PPE model not installed"
+    else:
         import cv2, numpy as np
-        frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR); detections, ready = run_yolo(frame) if frame is not None else ([], False)
-    labels = {str(x["label"]).lower() for x in detections}; missing = [item for item in SECTORS[sector] if item.lower() not in labels]
+        frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if frame is not None:
+            fh, fw = frame.shape[:2]
+            detections, ready = await asyncio.to_thread(run_yolo, frame)
+        if ready:
+            required, _custom = await effective_requirements(sector, worksite)
+            persons = associate_ppe(detections, required)
+            offenders = [p for p in persons if not p["compliant"]]
+            missing = sorted({m for p in offenders for m in p["missing"]})
+            if not persons: message = "No person detected in this frame"
+            elif offenders: message = f"{len(offenders)} of {len(persons)} worker(s) missing required PPE"
+            else: message = f"All {len(persons)} worker(s) fully compliant"
     evidence_path = None
-    if missing or ready:
+    if ready and missing:
         obj_path = f"{APP_NAME}/evidence/{user['id']}/{uuid.uuid4()}.jpg"
-        result = put_object(obj_path, raw, file.content_type or "image/jpeg")
+        result = await asyncio.to_thread(put_object, obj_path, raw, file.content_type or "image/jpeg")
         if result: evidence_path = result["path"]
-    record = {"id": str(uuid.uuid4()), "sector": sector, "worksite": worksite, "detections": detections, "missing_equipment": missing, "model_ready": ready, "created_at": now_iso(), "operator": user["email"], "evidence_path": evidence_path}
+    record = {"id": str(uuid.uuid4()), "sector": sector, "worksite": worksite, "detections": detections, "missing_equipment": missing, "persons": persons, "model_ready": ready, "created_at": now_iso(), "captured_at": captured_at, "operator": user["email"], "evidence_path": evidence_path}
     await db.detections.insert_one(record)
-    return FrameResult(id=record["id"], sector=sector, worksite=worksite, detections=detections, missing_equipment=missing, model_ready=ready, evidence_path=evidence_path)
+    return FrameResult(id=record["id"], sector=sector, worksite=worksite, detections=detections, missing_equipment=missing, model_ready=ready, evidence_path=evidence_path, persons=persons, message=message, frame_width=fw, frame_height=fh)
 
 @api_router.get("/files/{path:path}")
 async def download_file(path: str, auth: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
@@ -301,6 +397,7 @@ async def upload_model_complete(upload_id: str, filename: str, total_chunks: int
     except Exception as exc:
         check_path.unlink(); raise HTTPException(400, f"Checkpoint failed to load as a YOLO model: {str(exc)[:200]}")
     check_path.replace(Path(MODEL_PATH))
+    global _yolo; _yolo = None
     await asyncio.to_thread(put_object, f"{APP_NAME}/models/ppe.pt", raw, "application/octet-stream")
     for i in range(total_chunks):
         await asyncio.to_thread(put_object, f"{APP_NAME}/uploads/{upload_id}/{i}", b"", "application/octet-stream")

@@ -195,6 +195,10 @@ class TestWorksiteFilters:
 
 
 # ---------------- Chunked model upload ----------------
+# SKIPPED: the real production SH17 checkpoint is now installed at MODEL_PATH.
+# These tests assert "not installed" and one of them overwrites/deletes MODEL_PATH,
+# which would destroy the production model. Keep skipped unless testing on a clean env.
+@pytest.mark.skip(reason="Real ppe.pt installed; these tests are destructive to MODEL_PATH")
 class TestModelUpload:
     def test_status_initially_not_installed(self, sup_headers):
         r = requests.get(f"{BASE_URL}/api/model/status", headers=sup_headers, timeout=30)

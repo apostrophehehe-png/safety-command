@@ -1,0 +1,26 @@
+{
+  "summary": "Full retest of the 3 new features (site equipment rules, alert sound themes, offline capture queue) plus regression. Backend: 19 new pytest cases in tests/test_site_rules.py (site-rules CRUD, RBAC 403 for Operator on PUT/GET list, effective resolution default vs custom, detection computed against custom rule, captured_at on detections and alerts, unknown sector/blank worksite 400, unauth 401, revert deletes rule) — all 19 passed; existing tests/backend_test.py 28/28 passed. Frontend (Playwright, public URL): supervisor site-rules card (untick item, add custom item, save -> success note + pill CUSTOM RULE + row in rule-list, revert -> SECTOR DEFAULT, rule-remove-{site}-{sector} deletes), Monitor checklist live-updates to custom items within ~1s with SITE RULE tag and reverts on worksite change, sound theme select (4 options)+volume+test button with localStorage persistence across reload and no console errors, offline queue (route abort -> 'frame saved to the offline queue' + banner count 1->2 + Sync now drains banner; verified in Mongo the synced detections stored original captured_at timestamps), supervisor 10s polling picked up an API-created alert and open count went 11->12 without refresh, acknowledge/close, analytics worksite+reset filters, CSV/PDF downloads, notification settings save, model pill stays NOT INSTALLED. No blocking issues found.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Supervisor alerts", "issues": ["Some legacy alerts have captured_image stored as a blob: URL from earlier sessions, so the browser logs net::ERR_FILE_NOT_FOUND before the onError fallback image loads (cosmetic console noise only; consider rejecting blob:/data: URLs at alert creation)"]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_site_rules.py", "/app/backend/tests/backend_test.py", "/app/test_reports/pytest/site_rules.xml"],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "App.js Monitor/detect: offline queueing relies on `!e.response`, which also matches CORS/aborted-by-browser failures; acceptable but worth also checking navigator.onLine for clearer messaging.",
+    "sync() swallows all errors in a single try/catch around the loop: one failing queued frame stops the drain and leaves the rest queued without user feedback — consider per-item try/catch and an error note.",
+    "Alert creation accepts arbitrary captured_image strings including blob:/data: URLs (source of dead-image console errors); validate to evidence paths or http(s) only."
+  ],
+  "updated_files": ["/app/backend/tests/test_site_rules.py"],
+  "success_rate": {"backend": "100% (47/47)", "frontend": "100% of tested flows"},
+  "seed_data_creation": "Temporary rules for TEST_QA_SITE/Construction, QA North Yard/Construction and QA North Yard/Mining were created and deleted (db.site_rules now empty). Test alerts TEST_QA Worker/TEST_QA Worker2/TEST_QA Poll and workers TEST-REG1, TEST-UI9 remain in demo data; a few mock detections with captured_at also remain.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "supervisor@safeguard.demo / Supervisor#2026, operator@safeguard.demo / Operator#2026 (from /app/memory/test_credentials.md)",
+  "context_for_next_testing_agent": "Model deliberately NOT installed (no .pt uploaded this run); /app/backend/models is empty. Reusable backend suite: tests/test_site_rules.py (site rules + captured_at + regression) and tests/backend_test.py. Offline queue can be simulated with page.route('**/api/detections/frame*', abort('internetdisconnected')) then unroute + click sync-now-button. Site rules were cleaned up; TEST_* alerts/workers accumulate across iterations and inflate analytics counts.",
+  "rca_of_the_issue": "No functional defects reproduced. Only cosmetic console error from legacy blob: captured_image values on old alerts."
+}

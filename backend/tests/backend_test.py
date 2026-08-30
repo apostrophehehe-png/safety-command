@@ -146,27 +146,30 @@ class TestWorkersAlerts:
 # ---------------- Detections + Emergent Object Storage evidence ----------------
 class TestDetectionEvidence:
     def test_detect_frame_returns_evidence_path_and_downloadable(self, op_headers, op_token):
-        files = {"file": ("frame.jpg", io.BytesIO(JPEG_BYTES), "image/jpeg")}
+        # real model installed: use the reference construction photo so a person is detected
+        with open("/app/backend/tests/assets/construction_worker.jpg", "rb") as fh:
+            raw = fh.read()
+        files = {"file": ("frame.jpg", io.BytesIO(raw), "image/jpeg")}
         r = requests.post(f"{BASE_URL}/api/detections/frame",
                           params={"sector": "Construction", "worksite": "TEST Site"},
-                          files=files, headers=op_headers, timeout=90)
+                          files=files, headers=op_headers, timeout=120)
         assert r.status_code == 200, r.text
         data = r.json()
         assert data["sector"] == "Construction" and data["worksite"] == "TEST Site"
-        assert data["model_ready"] is False and data["detections"] == []
-        assert data["missing_equipment"] == ["Helmet", "Vest", "Gloves", "Boots"]
+        assert data["model_ready"] is True and data["detections"]
+        assert data["missing_equipment"] and "Helmet" not in data["missing_equipment"]
         assert data.get("evidence_path"), f"evidence_path missing: {data}"
 
         path = data["evidence_path"]
         dl = requests.get(f"{BASE_URL}/api/files/{path}", params={"auth": op_token}, timeout=90)
         assert dl.status_code == 200, dl.text[:300]
         assert dl.headers.get("Content-Type", "").startswith("image/jpeg")
-        assert dl.content == JPEG_BYTES
+        assert dl.content == raw
 
         # Also works with Authorization header
         dl2 = requests.get(f"{BASE_URL}/api/files/{path}", headers=op_headers, timeout=90)
         assert dl2.status_code == 200
-        assert dl2.content == JPEG_BYTES
+        assert dl2.content == raw
 
     def test_detect_frame_unknown_sector(self, op_headers):
         files = {"file": ("frame.jpg", io.BytesIO(JPEG_BYTES), "image/jpeg")}
@@ -197,7 +200,7 @@ class TestDetectionEvidence:
     def test_model_status(self, op_headers):
         r = requests.get(f"{BASE_URL}/api/model/status", headers=op_headers, timeout=20)
         assert r.status_code == 200
-        assert r.json()["ready"] is False
+        assert r.json()["ready"] is True
 
 
 # ---------------- Analytics with date-range + shift filters ----------------

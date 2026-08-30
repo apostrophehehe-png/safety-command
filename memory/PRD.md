@@ -27,7 +27,18 @@ Build a safety construction app that detects people without safety equipment, ca
 
 ## What's been implemented
 
-### 2026-06 (this session)
+### 2026-06 — Real AI Detection MVP (budget-focused)
+- REAL PPE detection replaced all mock logic: pretrained YOLOv8s (SH17 dataset, 17 classes incl. person/helmet/safety-vest/gloves/shoes) installed at `/app/backend/models/ppe.pt` (22MB, mirrored to object storage for restore). Model is cached in memory; inference ~1-3s CPU.
+- Construction-only AI: `AI_SECTORS={"Construction"}` with items Helmet, Safety Vest, Gloves, Safety Boots. Other sectors stay in the selector but return a checklist-only message.
+- Per-person association (`associate_ppe`): each detected person box collects overlapping PPE boxes (gear-in-person overlap >= 0.35); missing items computed PER PERSON — a helmet on one worker does not clear another. Response includes `persons` (box/missing/compliant), `message`, frame dims.
+- Monitor: bounding-box overlay canvas (green=compliant, red=missing labels, blue=gear), WORKER assignment dropdown (violation linked to selected registered worker, else "Unassigned worker"), beep + auto evidence capture + auto violation on breach.
+- Worker registration: photo upload to object storage (`POST /api/workers/photo`), photo shown in directory. Manual worker identification (dropdown) instead of fake face recognition.
+- Supervisor portal: stats (Violations Today, Unresolved, Compliance Rate via `GET /api/alerts/stats`), violation cards with real evidence frames, View Details modal, Mark Resolved (status Open→Resolved). Sidebar badge aligned to unresolved predicate.
+- Login bypass (per user request): login page ignores credentials — pick role, click enter → `POST /api/auth/demo {role}` issues a JWT. Legacy password login endpoint still exists but is unused by UI.
+- All fake/demo alerts, detections and TEST workers purged from DB; app starts clean.
+- Tested: iteration_7.json — backend 74 passed/6 skipped, all frontend flows passed; 3 reported issues (compliance-rate font, badge mismatch, legacy data) fixed and re-verified.
+
+### 2026-06 (earlier this fork)
 - Site Selector: worksite dropdown on Site Analytics and Incident Reports; backend `?worksite=` filter on `/api/analytics`, `/api/reports/alerts.csv`, `/api/reports/alerts.pdf`; new `GET /api/worksites`. Legacy alerts without a worksite field are counted under "Main Site" consistently in both display and filter paths (`site_query` helper).
 - Weekly Digest Email (Resend): supervisor "Alerts & model" settings page; `GET/PUT /api/settings/notifications` (digest emails, SMS numbers, toggles); `POST /api/digest/send` (send now), `GET /api/digest/preview`; background scheduler sends every Monday >= 07:00 UTC (dedup by ISO week in settings doc). GRACEFULLY DISABLED until `RESEND_API_KEY` is set in backend/.env (`SENDER_EMAIL` defaults to onboarding@resend.dev).
 - SMS Escalation (Twilio): `POST /api/alerts` fires background SMS to configured supervisor numbers on every new PPE breach. GRACEFULLY DISABLED until `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` are set in backend/.env. Settings page shows CONFIGURED / KEYS MISSING pills.
@@ -59,14 +70,14 @@ Build a safety construction app that detects people without safety equipment, ca
 ## Prioritized backlog
 
 ### P0 — next tasks
-- User uploads the trained PPE `.pt` checkpoint (now possible from the supervisor "Alerts & model" page) and validates class labels against sector equipment lists.
-- User adds RESEND_API_KEY and/or TWILIO_* keys to backend/.env to activate digest emails and SMS escalation.
-- Tune continuous detection thresholds and temporal smoothing using real site footage.
+- Field-tune detection thresholds (conf 0.35, overlap 0.35) with real site camera footage; consider temporal smoothing to avoid duplicate violations from the 3s camera loop.
+- Optional: face-recognition worker identification (structure ready — worker photos stored; manual assignment in place).
 
 ### P1
 - Worker search and filtering in the directory.
 - Alert filters and station identifiers.
+- Date-filtered Mongo queries/indexes for /api/alerts/stats before heavy load.
 
 ### P2
-- Configurable equipment requirements per site.
-- Offline capture queue for low-connectivity worksites.
+- Extend AI detection to more sectors (needs per-sector class mapping/models).
+- Re-enable real authentication when moving beyond demo (login bypass is intentional for this MVP).

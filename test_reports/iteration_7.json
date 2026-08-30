@@ -1,0 +1,43 @@
+{
+  "summary": "Tested the real-AI PPE detection MVP end-to-end. Backend: new pytest suite tests/test_ai_detection.py (16 cases: demo login bypass for both roles + JWT via /auth/me, model/status ready, real YOLO detection on /app/backend/tests/assets/construction_worker.jpg with per-person association, Mining gating, unknown sector 400, worker photo upload to object storage + retrieval, alerts stats shape/RBAC, alert create->list->resolve lifecycle with stats deltas, 10-sector list, analytics RBAC, CSV/PDF, effective site rule) - 16/16 passed. Full suite after updating stale legacy expectations: 74 passed, 6 skipped (destructive model-upload tests). Real detection returned model_ready=true, 1 person with box/missing/compliant, missing_equipment exactly ['Gloves','Safety Boots','Safety Vest'] with Helmet correctly EXCLUDED (per-person association proven), message '1 of 1 worker(s) missing required PPE', frame 1200x800, evidence_path uploaded and downloadable via /api/files. Frontend (Playwright, public URL): Operator + Supervisor login bypass with NO credentials, 10 sectors + Construction checklist (Helmet/Safety Vest/Gloves/Safety Boots), run-detection-button -> detection-result '1 worker(s) - 7 objects detected / Missing: Gloves, Safety Boots, Safety Vest' within ~3s, detection-overlay canvas 1200x800 with boxes visibly drawn, violation auto-created (13->14 alerts) with 'Unassigned worker' when nothing selected, worker registration with photo upload (photo renders, naturalWidth 1200), worker-assign-select -> next violation carried TEST_QA Photo Worker/TEST-UI88780, supervisor stats row (Violations today 14 / Unresolved 10 / Compliance 0%), alert card with REAL evidence frame + chips + status, view-details modal with large evidence image (1200x800) + Mark resolved/Close, modal Mark resolved flipped status to Resolved and unresolved 11->10, inline resolve-alert-{id} works, 10s polling picked up an API-created alert without refresh, analytics + reports pages load for Supervisor. One real design defect found (compliance-rate digit rendered at 10px).",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Supervisor stats - compliance rate", "issue": "The number renders at 10px DM Mono while the literal '%' renders at 42px, so the card reads as a giant '%' with a subscript-size '0'. Root cause: CSS rule `.metric-card span { font:10px 'DM Mono' }` also matches the nested wrapper span around the dynamic {stats.compliance_rate} value inside <strong>. Fix: scope it as `.metric-card > span` (or add `.metric-card strong span { font: inherit; }`).", "selector": "[data-testid=\"stat-compliance-rate\"] strong", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Supervisor alerts", "issues": ["Sidebar badge on 'Supervisor alerts' shows 8 while the header/stat 'Unresolved' shows 10: the badge counts status==='Open' only, whereas unresolved counts anything not Resolved/Closed (legacy 'Acknowledged' alerts). Align both to the same predicate.", "Legacy alert(s) still hold captured_image='https://example.com/capture.jpg' producing a net::ERR request-failed in console before the fallback image loads (cosmetic, legacy seed data)."]},
+      {"screen": "Whole app (dev preview only)", "issues": ["React console warning: '<span> cannot be a child of <option>' hydration warning coming from the Emergent dev instrumentation wrapper inside <option> in worker-assign-select; harmless in production build but noisy."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_ai_detection.py",
+    "/app/test_reports/pytest/ai_detection.xml",
+    "/app/test_reports/pytest/regression.xml"
+  ],
+  "action_items": [
+    "Fix `.metric-card span` CSS specificity so the compliance-rate value renders at 42px like the other stat cards (use `.metric-card > span`).",
+    "Make the sidebar unresolved badge use the same predicate as the stats (!['Resolved','Closed'].includes(status)) instead of status==='Open'.",
+    "Optional cleanup: purge legacy alerts whose captured_image is an external/blob URL (e.g. https://example.com/capture.jpg) and reject non-evidence URLs at alert creation."
+  ],
+  "critical_code_review_comments": [
+    "tests/test_new_features.py::TestModelUpload::test_valid_chunked_upload_then_cleanup uploads a fake .pt to MODEL_PATH and then unlinks it - that would DESTROY the real production /app/backend/models/ppe.pt. I marked the whole class @pytest.mark.skip; do not re-enable it against an env with the real model.",
+    "associate_ppe uses a fixed IoA threshold of 0.35 of the gear box inside the person box; with overlapping/adjacent workers a neighbour's helmet can be credited to the wrong person. Acceptable for MVP, worth noting as a known limitation.",
+    "/api/detections/frame stores every detection doc including full detections array; no TTL/index on created_at, and /api/alerts/stats scans up to 20000 alerts + 20000 detections in Python on each poll (10s polling per supervisor) - add date-filtered Mongo queries/indexes before real load.",
+    "No delete endpoints for workers/alerts, so TEST_* data accumulates and inflates analytics/stats across test iterations."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_ai_detection.py",
+    "/app/backend/tests/test_site_rules.py",
+    "/app/backend/tests/backend_test.py",
+    "/app/backend/tests/test_new_features.py"
+  ],
+  "success_rate": {"backend": "100% (74 passed, 6 intentionally skipped)", "frontend": "95% of tested flows (all functional flows pass; 1 styling defect)"},
+  "seed_data_creation": "Workers TEST-AI-1 (with object-storage photo) and TEST-UI88780 'TEST_QA Photo Worker' (photo via UI). Alerts: several real-detection violations (Unassigned worker / TEST_QA Photo Worker), plus TEST_QA AI Worker, TEST_QA Poll7. Some were resolved/closed during testing. No delete API, so these persist.",
+  "should_call_test_agent_after_fix": false,
+  "should_main_agent_self_test": true,
+  "test_credentials": "No credentials needed - POST /api/auth/demo {role}. Real logins still work: operator@safeguard.demo / Operator#2026, supervisor@safeguard.demo / Supervisor#2026",
+  "context_for_next_testing_agent": "Real SH17 YOLOv8s model is installed at /app/backend/models/ppe.pt (22MB) - DO NOT delete; TestModelUpload in tests/test_new_features.py is skipped because it overwrites/removes MODEL_PATH. Stale legacy expectations were updated: Construction items are now Helmet/Safety Vest/Gloves/Safety Boots, model/status ready=true, and detections on a garbage JPEG now return missing_equipment=[] (cv2 cannot decode -> model_ready false), so tests must use tests/assets/construction_worker.jpg. Inference on the reference image takes ~1-3s. Reusable suites: tests/test_ai_detection.py (AI + demo auth + alerts stats), tests/backend_test.py, tests/test_site_rules.py, tests/test_new_features.py. When asserting rendered images in Playwright, wait ~5-8s before reading naturalWidth (object-storage-proxied images load slowly and a 0 reading is a false negative).",
+  "rca_of_the_issue": "Compliance-rate styling: App.css `.metric-card span { font:10px 'DM Mono' }` is a descendant selector, so it also styles the wrapper span injected around the dynamic {stats.compliance_rate} expression inside <strong>, shrinking the digit to 10px while the sibling literal '%' keeps the 42px strong font. Badge/stat mismatch: sidebar badge filters status==='Open' while unresolved (frontend header and backend /api/alerts/stats) filters !['Resolved','Closed'], so legacy 'Acknowledged' alerts are counted in one place only."
+}
